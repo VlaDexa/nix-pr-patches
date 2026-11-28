@@ -164,20 +164,69 @@ def rootInputs (lock : Json) : List (String × String) :=
       | .error _ => pure [])
   pairs.toOption.getD [("nixpkgs", "nixpkgs")]
 
+/-- The non-empty `/`-separated segments of a url after its scheme, with any
+query or fragment dropped: `https://channels.nixos.org/a/b?x=1` gives
+`["channels.nixos.org", "a", "b"]`. -/
+def urlSegments (url : String) : List String :=
+  let u := ((url.splitOn "?").headD url).splitOn "#" |>.headD url
+  let u := match u.splitOn "://" with
+    | [_, rest] => rest
+    | _ => u
+  (u.splitOn "/").filter (· != "")
+
+/-- The nixos channel a channel tarball url points at, e.g. `nixos-unstable`
+for `https://channels.nixos.org/nixos-unstable/nixexprs.tar.zst` (or
+`https://nixos.org/channels/nixos-unstable/...`). The file name after the
+channel is not inspected, so `.tar.xz`, `.tar.zst`, etc. all work. Channel
+names are nixpkgs branch names. -/
+def channelOfUrl (url : String) : Option String :=
+  match urlSegments url with
+  | host :: "channels" :: chan :: _ :: _ =>
+    if host.toLower == "nixos.org" then some chan else none
+  | host :: chan :: _ :: _ =>
+    if host.toLower == "channels.nixos.org" then some chan else none
+  | _ => none
+
+/-- Whether `url` is a nixos release tarball, which is what channel urls
+redirect to and get locked as, e.g.
+`https://releases.nixos.org/nixos/unstable/nixos-27.05pre1131287.78cc855faf43/nixexprs.tar.zst`. -/
+def isReleaseUrl (url : String) : Bool :=
+  match urlSegments url with
+  | host :: kind :: _ :: _ =>
+    host.toLower == "releases.nixos.org" && (kind == "nixos" || kind == "nixpkgs")
+  | _ => false
+
+/-- The abbreviated nixpkgs revision in a release tarball url: the release
+directory is named `<name>.<shortrev>` (e.g. `nixos-25.11.12484.b6018f87da91`).
+Used when a lock records no `rev` for a channel input. -/
+def revOfReleaseUrl (url : String) : Option String :=
+  if !isReleaseUrl url then none
+  else
+    let isHex (s : String) : Bool :=
+      s.length >= 7 && s.length <= 40 &&
+        s.toList.all fun c => c.isDigit || ('a' ≤ c && c ≤ 'f')
+    -- skip the tarball file name, look at the directories closest to it
+    (urlSegments url).dropLast.reverse.findSome? fun seg =>
+      match (seg.splitOn ".").getLast? with
+      | some h => if isHex h then some h else none
+      | none => none
+
 /-- Whether a locked node is a NixOS/nixpkgs input: its `locked` (or, when
 that has no repo info, `original`) records `repo = "nixpkgs"` with a nixos
-owner, or the input's url points at `github.com/NixOS/nixpkgs` (covers
-`git`-type inputs, which record no owner/repo). Forks and unrelated repos
-do not qualify. -/
+owner, the input's url points at `github.com/NixOS/nixpkgs` (covers
+`git`-type inputs, which record no owner/repo), or it is a nixos channel
+tarball (`channels.nixos.org/<channel>/nixexprs.tar.*`, locked as a
+`releases.nixos.org` url). Forks and unrelated repos do not qualify. -/
 def isNixpkgsNode (node : Json) : Bool :=
   let locked := (node.getObjVal? "locked").toOption.getD Json.null
   let orig := (node.getObjVal? "original").toOption.getD Json.null
   let repo := (objStr locked "repo").orElse (fun _ => objStr orig "repo")
   let owner := (objStr locked "owner").orElse (fun _ => objStr orig "owner")
-  let url := (objStr locked "url").orElse (fun _ => objStr orig "url")
+  let urls := [objStr locked "url", objStr orig "url"].filterMap id
   let repoOk := repo == some "nixpkgs" && (owner.map String.toLower |>.getD "nixos") == "nixos"
-  let urlOk := (url.map String.toLower |>.getD "").contains "github.com/nixos/nixpkgs"
-  repoOk || urlOk
+  let urlOk := urls.any (·.toLower.contains "github.com/nixos/nixpkgs")
+  let channelOk := urls.any fun u => (channelOfUrl u).isSome || isReleaseUrl u
+  repoOk || urlOk || channelOk
 
 /-- The root flake's nixpkgs input in flake.lock: the input listed in
 `nodes.root.inputs` whose node locks NixOS/nixpkgs. Inputs that are not root
@@ -217,24 +266,28 @@ def warnMultipleNixpkgs (lock : Json) (name : String) : IO Unit := do
       s!" ({String.intercalate ", " names}); using {name}")
 
 /-- The locked nixpkgs revision from a parsed flake.lock, if the root flake
-has a nixpkgs input. -/
+has a nixpkgs input: `locked.rev`, or for a channel tarball locked without
+one, the abbreviated revision in its release url. -/
 def nixpkgsRev (lock : Json) : Option String :=
   match nixpkgsNode lock with
   | none => none
   | some (_, node) =>
     match node.getObjVal? "locked" with
     | .error _ => none
-    | .ok locked => objStr locked "rev"
+    | .ok locked =>
+      (objStr locked "rev").orElse fun _ => (objStr locked "url").bind revOfReleaseUrl
 
 /-- The nixpkgs ref from a parsed flake.lock (e.g. `nixos-unstable`), if the
-root flake has a nixpkgs input. -/
+root flake has a nixpkgs input: `original.ref`, or for a channel tarball the
+channel name from its url (channels are named after nixpkgs branches). -/
 def nixpkgsRef (lock : Json) : Option String :=
   match nixpkgsNode lock with
   | none => none
   | some (_, node) =>
-    match node.getObjVal? "original" with
-    | .error _ => none
-    | .ok orig => objStr orig "ref"
+    let orig := (node.getObjVal? "original").toOption.getD Json.null
+    let locked := (node.getObjVal? "locked").toOption.getD Json.null
+    (objStr orig "ref").orElse fun _ =>
+      ([objStr orig "url", objStr locked "url"].filterMap id).findSome? channelOfUrl
 
 /-- `(merged, merge_commit_sha)` from a `pulls/{PR}` response. -/
 def mergedInfoOf (j : Json) : Option (Bool × Option String) :=
