@@ -550,6 +550,55 @@ def testAddStillAddsWithoutPatcher : IO Unit := do
     let ls ← IO.FS.lines path
     check (ls.contains "    nixpkgs-patch-12345 = {") "patch added despite missing patcher"
 
+/-- A flake.lock (as written by nix) with nixos channel tarball inputs. -/
+def lockWithChannels : String :=
+  String.intercalate "\n"
+    [ "{",
+      "  \"nodes\": {",
+      "    \"nixpkgs\": {",
+      "      \"locked\": { \"lastModified\": 1795761588, \"rev\": \"78cc855faf4382e44b781c23bf9f456b924ef0e2\", \"type\": \"tarball\",",
+      "        \"url\": \"https://releases.nixos.org/nixos/unstable/nixos-27.05pre1131287.78cc855faf43/nixexprs.tar.zst\" },",
+      "      \"original\": { \"type\": \"tarball\", \"url\": \"https://channels.nixos.org/nixos-unstable/nixexprs.tar.zst\" }",
+      "    },",
+      "    \"stable\": {",
+      "      \"locked\": { \"type\": \"tarball\",",
+      "        \"url\": \"https://releases.nixos.org/nixos/25.11/nixos-25.11.12484.b6018f87da91/nixexprs.tar.xz\" },",
+      "      \"original\": { \"type\": \"tarball\", \"url\": \"https://channels.nixos.org/nixos-25.11/nixexprs.tar.xz\" }",
+      "    },",
+      "    \"root\": { \"inputs\": { \"nixpkgs\": \"nixpkgs\", \"stable\": \"stable\" } }",
+      "  },",
+      "  \"root\": \"root\",",
+      "  \"version\": 7",
+      "}" ] ++ "\n"
+
+/-- Channel tarball inputs are recognized as nixpkgs, whatever the archive
+extension; the branch is the channel name and the rev comes from
+`locked.rev`, or from the release url when the lock has none. -/
+def testNixpkgsChannel : IO Unit := do
+  check (channelOfUrl "https://channels.nixos.org/nixos-unstable/nixexprs.tar.zst" == some "nixos-unstable")
+    "channel from .tar.zst url"
+  check (channelOfUrl "https://channels.nixos.org/nixos-25.11/nixexprs.tar.xz" == some "nixos-25.11")
+    "channel from .tar.xz url"
+  check (channelOfUrl "https://nixos.org/channels/nixpkgs-unstable/nixexprs.tar.gz" == some "nixpkgs-unstable")
+    "channel from nixos.org/channels url"
+  check (channelOfUrl "https://example.org/nixos-unstable/nixexprs.tar.xz" == none) "other hosts rejected"
+  check (revOfReleaseUrl
+      "https://releases.nixos.org/nixpkgs/nixpkgs-26.11pre1128667.332be32d7d0c/nixexprs.tar.xz?narHash=x"
+      == some "332be32d7d0c") "short rev from release url"
+  match Json.parse lockWithChannels with
+  | .error e => throw (IO.userError s!"lock parse failed: {e}")
+  | .ok j =>
+    check ((nixpkgsInputNames j).length == 2) "both channel inputs are nixpkgs"
+    check (nixpkgsRev j == some "78cc855faf4382e44b781c23bf9f456b924ef0e2") "rev from locked.rev"
+    check (nixpkgsRef j == some "nixos-unstable") "ref from channel url"
+    -- without the `nixpkgs` input, `stable` (no locked.rev) is used
+    let stableOnly := lockWithChannels.replace "\"nixpkgs\": \"nixpkgs\", " ""
+    match Json.parse stableOnly with
+    | .error e => throw (IO.userError s!"lock parse failed: {e}")
+    | .ok j2 =>
+      check (nixpkgsRev j2 == some "b6018f87da91") "rev from release url"
+      check (nixpkgsRef j2 == some "nixos-25.11") "stable channel ref"
+
 /-- A tool is on `PATH` when it is there, and not otherwise. -/
 def testIsOnPath : IO Unit := do
   check (← isOnPath "sh") "sh found on PATH"
@@ -570,6 +619,7 @@ def main : IO Unit := do
   testNixpkgsRevV5Array
   testNixpkgsRevRenamedNode
   testNixpkgsRevRejectsFork
+  testNixpkgsChannel
   testMergedInfo
   testCompareStatusTrimmed
   testAddSkipsWhenMerged

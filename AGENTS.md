@@ -50,6 +50,13 @@ nixpkgs-patch-${PR_NUMBER} = {
    qualify, the input literally named `nixpkgs` wins (and a warning is
    printed). The revision and branch are `nodes.<input>.locked.rev` and
    `nodes.<input>.original.ref`.
+   NixOS channel tarballs (`https://channels.nixos.org/<channel>/nixexprs.tar.*`
+   or `https://nixos.org/channels/<channel>/...`, any archive extension) also
+   count as NixOS/nixpkgs; they lock to a `releases.nixos.org` url. For them
+   the branch is the channel name (channels are named after nixpkgs
+   branches), and if the lock has no `locked.rev`, the abbreviated revision
+   at the end of the release directory name
+   (`nixos-27.05pre1131287.78cc855faf43`) is used.
 3. For each patch PR, ask the public github api whether the PR was merged
    (`pulls/{PR}` -> `merged_at` / `merge_commit_sha`) and whether its merge
    commit is contained in the locked revision (`compare/{mergeCommit}...{rev}`:
