@@ -6,12 +6,14 @@ Kept in a library module so both the executable (`Main`) and the tests
 -/
 
 def usage : String :=
-  "usage: nix-pr-patches <PR_NUMBER> [NAME] [--pre TARGET]   add a patch input for the PR\n" ++
-  "       nix-pr-patches list                                list patch inputs in application order\n" ++
-  "       nix-pr-patches trim                                remove patch inputs merged into nixpkgs\n" ++
+  "usage: nix-pr-patches <PR_NUMBER> [NAME] [--post TARGET] [--pre TARGET]   add a patch input for the PR\n" ++
+  "       nix-pr-patches list                                                list patch inputs in application order\n" ++
+  "       nix-pr-patches trim                                                remove patch inputs merged into nixpkgs\n" ++
   "\n" ++
-  "--pre TARGET   apply the new patch before TARGET (a PR number or input name);\n" ++
-  "               the target may be renamed, since patches apply in name order"
+  "--pre TARGET    apply the new patch before TARGET (a PR number or input name);\n" ++
+  "                the target may be renamed, since patches apply in name order\n" ++
+  "--post TARGET   apply the new patch after TARGET; combine with --pre to put\n" ++
+  "                it between two patches"
 
 /-- Whether an executable named `tool` is in one of the `PATH` directories. -/
 def isOnPath (tool : String) : IO Bool := do

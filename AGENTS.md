@@ -34,19 +34,23 @@ nixpkgs-patch-${PR_NUMBER} = {
     flake = false;
 };
 ```
-7. With `--pre TARGET` (anywhere in the arguments) the new patch must be
-   applied before TARGET. TARGET is a PR number (matched against the
-   inputs' patch urls) or a managed input name, with or without the
-   `nixpkgs-patch-` prefix; an unknown or ambiguous target is an error,
-   checked before the merged check. nixpkgs-patcher applies patches in
-   alphabetical order of input name, so ordering is done by naming:
-   - if `nixpkgs-patch-${NAME}` already sorts before the target, it is used
-     as is and nothing is renamed;
-   - otherwise the new input is named `<target>-0-${NAME}` and the target is
-     renamed to `<target>-1`, so both keep the target's place relative to
-     all other patches. Warn if the old target name is still mentioned
-     elsewhere in flake.nix, and tell the user to run `nix flake lock`.
-   The new block is inserted directly above the target's block.
+7. With `--pre TARGET` and/or `--post TARGET` (anywhere in the arguments,
+   each at most once) the new patch must be applied before the `--pre`
+   target and after the `--post` target. A TARGET is a PR number (matched
+   against the inputs' patch urls) or a managed input name, with or without
+   the `nixpkgs-patch-` prefix. An unknown or ambiguous target, or a
+   `--post` target that is not applied before the `--pre` target, is an
+   error, checked before the merged check. nixpkgs-patcher applies patches
+   in alphabetical order of input name, so ordering is done by naming; the
+   first of these that sorts correctly and is not taken is used:
+   1. `nixpkgs-patch-${NAME}` (nothing renamed);
+   2. with `--post`: `<post target>-1-${NAME}` (nothing renamed);
+   3. with `--pre`: `<pre target>-0-${NAME}`, renaming the `--pre` target
+      to `<pre target>-1`, so both keep its place relative to all other
+      patches. Warn if the old target name is still mentioned elsewhere in
+      flake.nix, and tell the user to run `nix flake lock`.
+   The new block is inserted directly above the `--pre` target's block, or
+   with only `--post`, directly below the `--post` target's block.
 8. Done
 
 ## Listing patches: `nix-pr-patches list`

@@ -715,6 +715,70 @@ def testAddCommandPre : IO Unit := do
     let ls ← IO.FS.lines path
     check (ls.contains "    nixpkgs-patch-12345-0-99999 = {") "new nested input"
     check (ls.contains "    nixpkgs-patch-12345-1 = {") "renamed target"
+
+/-- Runs `applyPatchOrdered` and returns the new lines, failing otherwise. -/
+def orderedLines (name pr : String) (post pre : Option String) (lines : Array String) :
+    IO (Array String × String × Option (String × String)) :=
+  match applyPatchOrdered name pr post pre lines with
+  | .added ls n r => pure (ls, n, r)
+  | .present _ => throw (IO.userError "unexpected: present")
+  | .error e => throw (IO.userError s!"unexpected error: {e}")
+
+/-- `--post` with a name that already sorts after the target keeps it and
+puts the block right below the target. -/
+def testPostPlain : IO Unit := do
+  let (ls, n, r) ← orderedLines "99999" "99999" (some "12345") none listLines
+  check (n == "nixpkgs-patch-99999" && r == none) s!"plain name kept: {n}"
+  let i := findLine ls.toList (· == "    nixpkgs-patch-12345 = {")
+  let j := findLine ls.toList (· == "    nixpkgs-patch-99999 = {")
+  check (i.isSome && j == i.map (· + 4)) "new block right below the target"
+
+/-- `--post` with a name that sorts before the target nests it after the
+target without renaming anything. -/
+def testPostNests : IO Unit := do
+  let (ls, n, r) ← orderedLines "100" "100" (some "20000") none listLines
+  check (n == "nixpkgs-patch-20000-1-100" && r == none) s!"nested name: {n}"
+  let order := (inApplicationOrder (findManagedInputs ls)).map (·.name)
+  check (order == ["nixpkgs-patch-12345", "nixpkgs-patch-20000", "nixpkgs-patch-20000-1-100",
+      "nixpkgs-patch-fix-foo"]) s!"application order: {order}"
+
+/-- `--post A --pre B` puts the new input between A and B: plain if it
+fits, after A if that fits, else under B with B renamed. -/
+def testPostAndPre : IO Unit := do
+  let (_, n1, r1) ← orderedLines "15000" "15000" (some "12345") (some "20000") listLines
+  check (n1 == "nixpkgs-patch-15000" && r1 == none) s!"plain fits between: {n1}"
+  let (ls2, n2, r2) ← orderedLines "99999" "99999" (some "12345") (some "20000") listLines
+  check (n2 == "nixpkgs-patch-12345-1-99999" && r2 == none) s!"after the post target: {n2}"
+  let j := findLine ls2.toList (· == "    nixpkgs-patch-20000 = {")
+  let i := findLine ls2.toList (· == "    nixpkgs-patch-12345-1-99999 = {")
+  check (i.isSome && j == i.map (· + 4)) "block right above the pre target"
+  -- after the post target fits too when the pre target is a nested sibling
+  let (ls3, _, _) ← preLines "99999" "99999" "12345" listLines
+  let (_, n3, r3) ← orderedLines "77777" "77777"
+    (some "nixpkgs-patch-12345-0-99999") (some "nixpkgs-patch-12345-1") ls3
+  check (n3 == "nixpkgs-patch-12345-0-99999-1-77777" && r3 == none) s!"between siblings: {n3}"
+  -- B starts with A's name, so nothing after A sorts before B without renaming B
+  let nested : Array String := #[
+    "  inputs = {",
+    "    nixpkgs-patch-5 = {",
+    "        url = \"https://github.com/NixOS/nixpkgs/pull/5.patch\";",
+    "    };",
+    "    nixpkgs-patch-5-1 = {",
+    "        url = \"https://github.com/NixOS/nixpkgs/pull/6.patch\";",
+    "    };",
+    "  };"]
+  let (ls4, n4, r4) ← orderedLines "77777" "77777" (some "5") (some "6") nested
+  check (n4 == "nixpkgs-patch-5-1-0-77777") s!"under the pre target: {n4}"
+  check (r4 == some ("nixpkgs-patch-5-1", "nixpkgs-patch-5-1-1")) "pre target renamed"
+  let order := (inApplicationOrder (findManagedInputs ls4)).map (·.name)
+  check (order == ["nixpkgs-patch-5", "nixpkgs-patch-5-1-0-77777", "nixpkgs-patch-5-1-1"])
+    s!"application order: {order}"
+
+/-- `--post A --pre B` with B applied before A is an error. -/
+def testPostAfterPreErrors : IO Unit := do
+  match applyPatchOrdered "1" "1" (some "20000") (some "12345") listLines with
+  | .error _ => pure ()
+  | _ => throw (IO.userError "post target after pre target must be an error")
 def main : IO Unit := do
   testAddNewPatch
   testAlreadyPresent
@@ -752,4 +816,8 @@ def main : IO Unit := do
   testPreErrors
   testContainsIdent
   testAddCommandPre
+  testPostPlain
+  testPostNests
+  testPostAndPre
+  testPostAfterPreErrors
   IO.println "all tests passed"
