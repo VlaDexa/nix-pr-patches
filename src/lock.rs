@@ -199,10 +199,190 @@ pub fn locked_nixpkgs(contents: &str) -> Result<LockedNixpkgs, String> {
     })
 }
 
+/// A minimal JSON scanner that finds byte spans without building values, so
+/// an edit can change only those bytes and keep nix's formatting.
+struct Scan<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl Scan<'_> {
+    fn ws(&mut self) {
+        while self.s.get(self.i).is_some_and(u8::is_ascii_whitespace) {
+            self.i += 1;
+        }
+    }
+
+    fn eat(&mut self, c: u8) -> Option<()> {
+        self.ws();
+        (self.s.get(self.i) == Some(&c)).then(|| self.i += 1)
+    }
+
+    /// A string; returns the range of its contents (between the quotes).
+    fn string(&mut self) -> Option<std::ops::Range<usize>> {
+        self.eat(b'"')?;
+        let start = self.i;
+        loop {
+            match self.s.get(self.i)? {
+                b'\\' => self.i += 2,
+                b'"' => break,
+                _ => self.i += 1,
+            }
+        }
+        self.i += 1;
+        Some(start..self.i - 1)
+    }
+
+    fn skip_value(&mut self) -> Option<()> {
+        self.ws();
+        match self.s.get(self.i)? {
+            b'"' => self.string().map(|_| ()),
+            open @ (b'{' | b'[') => {
+                let close = if *open == b'{' { b'}' } else { b']' };
+                self.i += 1;
+                if self.eat(close).is_some() {
+                    return Some(());
+                }
+                loop {
+                    if close == b'}' {
+                        self.string()?;
+                        self.eat(b':')?;
+                    }
+                    self.skip_value()?;
+                    if self.eat(close).is_some() {
+                        return Some(());
+                    }
+                    self.eat(b',')?;
+                }
+            }
+            _ => {
+                while self
+                    .s
+                    .get(self.i)
+                    .is_some_and(|c| !matches!(c, b',' | b'}' | b']') && !c.is_ascii_whitespace())
+                {
+                    self.i += 1;
+                }
+                Some(())
+            }
+        }
+    }
+
+    /// In the object at the current position, the span of the key at
+    /// `path` (nested object keys).
+    fn key_span(&mut self, path: &[&str]) -> Option<std::ops::Range<usize>> {
+        let (first, rest) = path.split_first()?;
+        self.eat(b'{')?;
+        if self.eat(b'}').is_some() {
+            return None;
+        }
+        loop {
+            let key = self.string()?;
+            self.eat(b':')?;
+            if &self.s[key.clone()] == first.as_bytes() {
+                return if rest.is_empty() {
+                    Some(key)
+                } else {
+                    self.ws();
+                    self.key_span(rest)
+                };
+            }
+            self.skip_value()?;
+            if self.eat(b'}').is_some() {
+                return None;
+            }
+            self.eat(b',')?;
+        }
+    }
+}
+
+/// Renames the root flake's input `old` to `new` in a flake.lock's contents.
+///
+/// The node it points to is kept, so the input keeps its pin (`nix flake
+/// lock` re-fetches inputs it finds no lock entry for). Only the key's bytes
+/// change. `None` when the lock does not map `old` in
+/// `nodes.root.inputs` (also for the old list form) or already has `new`.
+#[must_use]
+pub fn rename_root_input(contents: &str, old: &str, new: &str) -> Option<String> {
+    let root_inputs = |text: &str| -> Option<Value> {
+        let mut bytes = text.as_bytes().to_vec();
+        let lock: Value = simd_json::to_owned_value(&mut bytes).ok()?;
+        let inputs = lock.get("nodes")?.get("root")?.get("inputs")?;
+        inputs.is_object().then(|| inputs.clone())
+    };
+    let before = root_inputs(contents)?;
+    if before.get(old).is_none() || before.get(new).is_some() {
+        return None;
+    }
+    let span = Scan {
+        s: contents.as_bytes(),
+        i: 0,
+    }
+    .key_span(&["nodes", "root", "inputs", old])?;
+    let mut out = contents.to_owned();
+    out.replace_range(span, new);
+    let after = root_inputs(&out)?;
+    (after.get(new) == before.get(old) && after.get(old).is_none()).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use simd_json::json;
+
+    const PATCH_LOCK: &str = r#"{
+  "nodes": {
+    "nixpkgs-patch-5": {
+      "flake": false,
+      "locked": { "narHash": "sha256-x", "type": "file", "url": "https://github.com/NixOS/nixpkgs/pull/5.patch" },
+      "original": { "type": "file", "url": "https://github.com/NixOS/nixpkgs/pull/5.patch" }
+    },
+    "other": { "inputs": { "nixpkgs-patch-5": "nixpkgs-patch-5" }, "locked": [] },
+    "root": {
+      "inputs": {
+        "nixpkgs-patch-5": "nixpkgs-patch-5",
+        "nixpkgs-patch-6": "nixpkgs-patch-6"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+"#;
+
+    #[test]
+    fn renames_only_the_root_input_key() {
+        let out = rename_root_input(PATCH_LOCK, "nixpkgs-patch-5", "nixpkgs-patch-5-1").unwrap();
+        assert_eq!(
+            out,
+            PATCH_LOCK.replace(
+                "        \"nixpkgs-patch-5\": \"nixpkgs-patch-5\"",
+                "        \"nixpkgs-patch-5-1\": \"nixpkgs-patch-5\""
+            ),
+            "the node and the transitive input keep their names"
+        );
+    }
+
+    #[test]
+    fn rename_root_input_refuses_what_it_cannot_do() {
+        let r = |c: &str, old: &str, new: &str| rename_root_input(c, old, new);
+        assert_eq!(r(PATCH_LOCK, "nixpkgs-patch-9", "x"), None, "unknown input");
+        assert_eq!(
+            r(PATCH_LOCK, "nixpkgs-patch-5", "nixpkgs-patch-6"),
+            None,
+            "taken"
+        );
+        assert_eq!(r("{ not json", "a", "b"), None);
+        let list = r#"{"nodes":{"a":{},"root":{"inputs":["a"]}},"root":"root","version":5}"#;
+        assert_eq!(r(list, "a", "b"), None, "list form maps names to nodes");
+        let compact = r#"{"nodes":{"a":{"x":[1,{"y":null}]},"root":{"inputs":{"a":"a"}}},"root":"root","version":7}"#;
+        assert_eq!(
+            r(compact, "a", "b").as_deref(),
+            Some(
+                r#"{"nodes":{"a":{"x":[1,{"y":null}]},"root":{"inputs":{"b":"a"}}},"root":"root","version":7}"#
+            )
+        );
+    }
 
     fn github(owner: &str, rev: &str, r#ref: &str) -> Value {
         json!({

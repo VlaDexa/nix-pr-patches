@@ -592,3 +592,48 @@ async fn diff_urls_are_pr_patches() {
     assert!(stdout(&o).contains("removing nixpkgs-patch-10-mycelium (merged into lockedrev)"));
     assert!(!env.flake().contains("mycelium"));
 }
+
+#[test]
+fn add_pre_renames_target_in_lock() {
+    let lock = r#"{
+  "nodes": {
+    "nixpkgs": {
+      "locked": { "owner": "NixOS", "repo": "nixpkgs", "rev": "lockedrev", "type": "github" },
+      "original": { "owner": "NixOS", "ref": "nixos-unstable", "repo": "nixpkgs", "type": "github" }
+    },
+    "nixpkgs-patch-12345": {
+      "flake": false,
+      "locked": { "narHash": "sha256-pinned", "type": "file", "url": "https://github.com/NixOS/nixpkgs/pull/12345.patch" },
+      "original": { "type": "file", "url": "https://github.com/NixOS/nixpkgs/pull/12345.patch" }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "nixpkgs-patch-12345": "nixpkgs-patch-12345"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
+"#;
+    let env = Env::new(FLAKE, Some(lock));
+    let o = env.run(&["99999", "--pre", "12345"]);
+    assert_ok(&o);
+    assert!(
+        stdout(&o).contains(
+            "renamed nixpkgs-patch-12345 to nixpkgs-patch-12345-1 in flake.lock too, so it keeps its pin"
+        ),
+        "{}",
+        stdout(&o)
+    );
+    assert!(stdout(&o).contains("run `nix flake lock` to lock the new input"));
+    let new_lock = fs::read_to_string(env.dir.path().join("flake.lock")).unwrap();
+    assert_eq!(
+        new_lock,
+        lock.replace(
+            "        \"nixpkgs-patch-12345\": \"nixpkgs-patch-12345\"",
+            "        \"nixpkgs-patch-12345-1\": \"nixpkgs-patch-12345\""
+        )
+    );
+}

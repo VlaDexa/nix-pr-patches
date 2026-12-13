@@ -83,9 +83,13 @@ nixpkgs-patch-${PR_NUMBER} = {
    3. with `--pre`: `<pre target>-0-${NAME}`, renaming the `--pre` target
       to `<pre target>-1`, so both keep its place relative to all other
       patches. Warn if the old target name is still mentioned elsewhere in
-      flake.nix, and tell the user to run `nix flake lock`.
+      flake.nix. Rename it in flake.lock too (only its key in
+      `nodes.root.inputs`, the node keeps its name, the rest of the file is
+      untouched), so `nix flake lock` keeps its pin instead of re-fetching;
+      skip that if the lock has no such key (or the old list form).
    The new block is inserted directly above the `--pre` target's block, or
    with only `--post`, directly below the `--post` target's block.
+   After adding, tell the user to run `nix flake lock` to lock the new input.
 8. Done
 
 ## Listing patches: `nix-pr-patches list`
