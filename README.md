@@ -20,8 +20,10 @@ Set `GITHUB_TOKEN` for a higher GitHub API rate limit.
 ## Shell completions
 
 The Nix package installs bash, zsh and fish completions. They complete commands,
-flags, and the patch inputs of `./flake.nix` as `--pre`/`--post` targets. Without
-Nix, register them yourself:
+flags, and the patch inputs of `./flake.nix` as `--pre`/`--post` targets: by full
+name, by name without the `nixpkgs-patch-` prefix, or by PR number (type digits).
+With `--post A` already given, `--pre` only offers targets after A, and vice versa.
+Without Nix, register them yourself:
 
 ```sh
 source <(COMPLETE=bash nix-pr-patches)       # bash

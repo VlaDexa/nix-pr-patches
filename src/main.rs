@@ -1,6 +1,7 @@
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
 use nix_pr_patches::commands::{self, AddOptions};
+use nix_pr_patches::complete::{self, Flag};
 use nix_pr_patches::flake;
 use nix_pr_patches::merged::{Checker, Config};
 use std::ffi::OsStr;
@@ -37,11 +38,11 @@ struct Cli {
     name: Option<String>,
 
     /// Apply the new patch before TARGET (a PR number or input name)
-    #[arg(long, value_name = "TARGET", add = ArgValueCompleter::new(complete_targets))]
+    #[arg(long, value_name = "TARGET", add = ArgValueCompleter::new(|c: &OsStr| complete_targets(Flag::Pre, c)))]
     pre: Option<String>,
 
     /// Apply the new patch after TARGET (a PR number or input name)
-    #[arg(long, value_name = "TARGET", add = ArgValueCompleter::new(complete_targets))]
+    #[arg(long, value_name = "TARGET", add = ArgValueCompleter::new(|c: &OsStr| complete_targets(Flag::Post, c)))]
     post: Option<String>,
 }
 
@@ -62,20 +63,19 @@ fn parse_name(s: &str) -> Result<String, String> {
     }
 }
 
-/// The patch inputs of ./flake.nix, as --pre/--post candidates.
-fn complete_targets(current: &OsStr) -> Vec<CompletionCandidate> {
-    let current = current.to_string_lossy();
+/// `flag`'s targets from ./flake.nix, given the command line being completed.
+fn complete_targets(flag: Flag, current: &OsStr) -> Vec<CompletionCandidate> {
     let Ok(contents) = std::fs::read_to_string(FLAKE) else {
         return vec![];
     };
     let lines: Vec<String> = contents.lines().map(str::to_owned).collect();
-    flake::in_application_order(flake::find_managed_inputs(&lines))
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let words = complete::command_line_words(&args);
+    complete::target_candidates(&lines, flag, &current.to_string_lossy(), &words)
         .into_iter()
-        .filter(|i| i.name.starts_with(&*current))
-        .map(|i| {
-            let help = i.pr.map_or_else(|| "patch".into(), |n| format!("PR #{n}"));
-            CompletionCandidate::new(i.name).help(Some(help.into()))
-        })
+        .map(|c| CompletionCandidate::new(c.value).help(Some(c.help.into())))
         .collect()
 }
 

@@ -493,3 +493,33 @@ fn completes_commands_flags_and_targets() {
         ["nixpkgs-patch-20000"]
     );
 }
+
+#[test]
+fn completes_pr_numbers_and_short_names() {
+    let env = Env::new(
+        &FLAKE.replace(
+            "  };\n  outputs",
+            "    nixpkgs-patch-fix-foo.url = \"https://github.com/NixOS/nixpkgs/pull/12399.patch\";\n  };\n  outputs",
+        ),
+        None,
+    );
+    assert_eq!(complete(&env, &["1", "--pre", "123"]), ["12345", "12399"]);
+    assert_eq!(complete(&env, &["1", "--post", "fix"]), ["fix-foo"]);
+}
+
+#[test]
+fn completion_narrows_by_the_other_flag() {
+    let env = Env::new(FLAKE, None);
+    assert_eq!(
+        complete(&env, &["1", "--post", "12345", "--pre", ""]),
+        ["nixpkgs-patch-20000"]
+    );
+    assert_eq!(
+        complete(&env, &["1", "--pre", "nixpkgs-patch-20000", "--post", ""]),
+        ["nixpkgs-patch-12345"]
+    );
+    assert_eq!(
+        complete(&env, &["1", "--pre", "12345", "--post", ""]),
+        Vec::<String>::new()
+    );
+}
