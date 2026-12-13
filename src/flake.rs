@@ -20,13 +20,15 @@ pub fn patch_url(pr: u64) -> String {
     format!("https://github.com/NixOS/nixpkgs/pull/{pr}.patch")
 }
 
-/// The PR number of a nixpkgs PR patch url (`.../pull/12345.patch`).
+/// The PR number of a nixpkgs PR patch url: `.../pull/12345.patch`, or
+/// `.../pull/12345.diff` as nixpkgs-patcher's README writes them.
 #[must_use]
 pub fn pr_of_patch_url(url: &str) -> Option<u64> {
     url.match_indices("pull/").find_map(|(i, key)| {
         let rest = &url[i + key.len()..];
         let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        if digits > 0 && rest[digits..].starts_with(".patch") {
+        let suffix = &rest[digits..];
+        if digits > 0 && (suffix.starts_with(".patch") || suffix.starts_with(".diff")) {
             rest[..digits].parse().ok()
         } else {
             None
@@ -237,13 +239,14 @@ impl Flake {
         });
     }
 
-    /// Whether PR `pr`'s patch url is the url of a managed input. Unmanaged
-    /// inputs with the same url do not count.
+    /// The url of the managed input whose url is PR `pr`'s patch (or diff).
+    /// Unmanaged inputs with the same url do not count.
     #[must_use]
-    pub fn has_pr_patch(&self, pr: u64) -> bool {
+    pub fn pr_patch_url(&self, pr: u64) -> Option<&str> {
         self.inputs
             .iter()
-            .any(|i| i.url.as_deref().and_then(pr_of_patch_url) == Some(pr))
+            .filter_map(|i| i.url.as_deref())
+            .find(|u| pr_of_patch_url(u) == Some(pr))
     }
 }
 
@@ -357,7 +360,7 @@ pub fn format_list(inputs: &[ManagedInput]) -> Vec<String> {
 /// The result of adding a patch input.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AddResult {
-    /// The PR's patch url is already in a managed input.
+    /// The PR is already patched by a managed input with this url.
     Present(String),
     /// The new flake text; `renamed` is the `--pre` target's `(old, new)`
     /// name if it had to be renamed.
@@ -376,8 +379,8 @@ pub enum AddResult {
 /// When `src` cannot be parsed or has no inputs to add to.
 pub fn apply_patch(name: &str, pr: u64, src: &str) -> Result<AddResult, String> {
     let flake = Flake::parse(src)?;
-    if flake.has_pr_patch(pr) {
-        return Ok(AddResult::Present(patch_url(pr)));
+    if let Some(url) = flake.pr_patch_url(pr) {
+        return Ok(AddResult::Present(url.to_owned()));
     }
     let (at, text) = match flake.append.ok_or("no inputs found")? {
         AppendPoint::Block { close, indent } => {
@@ -484,8 +487,8 @@ pub fn apply_patch_ordered(
     src: &str,
 ) -> Result<AddResult, String> {
     let flake = Flake::parse(src)?;
-    if flake.has_pr_patch(pr) {
-        return Ok(AddResult::Present(patch_url(pr)));
+    if let Some(url) = flake.pr_patch_url(pr) {
+        return Ok(AddResult::Present(url.to_owned()));
     }
     let inputs = &flake.inputs;
     let (a, b) = resolve_order(inputs, post, pre)?;
@@ -898,6 +901,38 @@ mod tests {
         assert_eq!((name.as_str(), renamed), ("nixpkgs-patch-100", None));
         assert!(
             pos(&text, "    nixpkgs-patch-100 = {") < pos(&text, "    nixpkgs-patch-20000 = {")
+        );
+    }
+
+    #[test]
+    fn diff_urls_count_as_pr_patches() {
+        let diff = "https://github.com/NixOS/nixpkgs/pull/402466.diff";
+        assert_eq!(pr_of_patch_url(diff), Some(402_466));
+        assert_eq!(
+            pr_of_patch_url("https://github.com/NixOS/nixpkgs/pull/1.patch?full_index=1"),
+            Some(1)
+        );
+        assert_eq!(
+            pr_of_patch_url("https://github.com/NixOS/nixpkgs/pull/1.txt"),
+            None
+        );
+        assert_eq!(
+            pr_of_patch_url("https://github.com/NixOS/nixpkgs/pull/1"),
+            None
+        );
+        let src = format!(
+            "{{ inputs = {{ nixpkgs-patch-10-mycelium = {{ url = \"{diff}\"; flake = false; }}; }}; }}"
+        );
+        let inputs = find_managed_inputs(&src).unwrap();
+        assert_eq!(inputs[0].pr, Some(402_466));
+        assert_eq!(
+            apply_patch("402466", 402_466, &src),
+            Ok(AddResult::Present(diff.into())),
+            "present, reported with the url in the flake"
+        );
+        assert_eq!(
+            resolve_target(&inputs, "402466").map(|i| i.name.as_str()),
+            Ok("nixpkgs-patch-10-mycelium")
         );
     }
 

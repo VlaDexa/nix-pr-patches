@@ -56,9 +56,10 @@ with crane (`flake.nix`).
    repository reference, so all written forms count: `github:` shorthand,
    https urls, multiline blocks, pinned refs/revs, renamed inputs). If not,
    warn that the patch inputs will not be applied — but still add.
-5. Check by url whether the PR is already in flake.nix: if
-   `https://github.com/NixOS/nixpkgs/pull/${PR_NUMBER}.patch` already appears
-   in a `nixpkgs-patch-*` input, do nothing. Inputs under other names (e.g.
+5. Check by url whether the PR is already in flake.nix: if a
+   `nixpkgs-patch-*` input's url is the PR's patch or diff
+   (`.../pull/${PR_NUMBER}.patch` or `.diff`, as nixpkgs-patcher's README
+   writes them), say so with that url and do nothing. Inputs under other names (e.g.
    `bcachefs-nixpkgs-patch-429126`) are not managed by this tool and are
    ignored by this check.
 6. Otherwise we need to add an input in form of
@@ -99,8 +100,8 @@ nixpkgs-patch-${PR_NUMBER} = {
    in add step 1).
    Inputs whose name does not start with `nixpkgs-patch` (e.g.
    `bcachefs-nixpkgs-patch-429126`) are not managed and are never touched.
-   The PR number of a block is read from its patch url (input names can be
-   arbitrary), falling back to digits in the name.
+   The PR number of an input is read from its `pull/N.patch` or `pull/N.diff`
+   url (input names can be arbitrary), falling back to digits in the name.
 2. Read flake.lock (parsed with simd-json) to
    find the locked nixpkgs revision and branch. Only the root flake's own
    inputs (`nodes.root.inputs`, in either lock format) are considered, so a

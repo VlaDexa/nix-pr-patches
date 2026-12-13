@@ -560,3 +560,35 @@ fn unparsable_flake_is_an_error() {
         );
     }
 }
+
+#[tokio::test]
+async fn diff_urls_are_pr_patches() {
+    let server = MockServer::start().await;
+    mock_json(&server, "pulls/402466", 200, MERGED).await;
+    mock_json(
+        &server,
+        "compare/m...lockedrev",
+        200,
+        r#"{"status":"ahead"}"#,
+    )
+    .await;
+    let flake = FLAKE.replace(
+        "  };\n  outputs",
+        "    nixpkgs-patch-10-mycelium = {\n      url = \"https://github.com/NixOS/nixpkgs/pull/402466.diff\";\n      flake = false;\n    };\n  };\n  outputs",
+    );
+    let env = Env::new(&flake, None).with_api(&server);
+    assert!(stdout(&env.run(&["list"])).contains(
+        "nixpkgs-patch-10-mycelium  #402466  https://github.com/NixOS/nixpkgs/pull/402466.diff"
+    ));
+    let o = env.run(&["402466"]);
+    assert_ok(&o);
+    assert!(
+        stdout(&o)
+            .contains("already in flake.nix (https://github.com/NixOS/nixpkgs/pull/402466.diff)")
+    );
+    fs::write(env.dir.path().join("flake.lock"), LOCK).unwrap();
+    let o = env.run(&["trim"]);
+    assert_ok(&o);
+    assert!(stdout(&o).contains("removing nixpkgs-patch-10-mycelium (merged into lockedrev)"));
+    assert!(!env.flake().contains("mycelium"));
+}
