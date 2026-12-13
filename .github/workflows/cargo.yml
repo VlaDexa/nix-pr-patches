@@ -3,6 +3,9 @@ name: Cargo build and tests
 on:
   push:
   pull_request:
+  # attach the build to GitHub releases when they are published
+  release:
+    types: [published]
 
 jobs:
   build-and-test:
@@ -45,3 +48,26 @@ jobs:
         with:
           name: nix-pr-patches-linux-x86_64
           path: target/release/nix-pr-patches
+
+  attach-to-release:
+    if: github.event_name == 'release'
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # upload release assets
+    steps:
+      - name: Download executable
+        uses: actions/download-artifact@v7
+        with:
+          name: nix-pr-patches-linux-x86_64
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          mv nix-pr-patches nix-pr-patches-linux-x86_64
+          chmod +x nix-pr-patches-linux-x86_64
+          sha256sum nix-pr-patches-linux-x86_64 > nix-pr-patches-linux-x86_64.sha256
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            nix-pr-patches-linux-x86_64 nix-pr-patches-linux-x86_64.sha256
