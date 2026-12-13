@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         nixpkgs:
-          - default # nixpkgs locked in flake.lock (via lean4-nix)
+          - default # nixpkgs locked in flake.lock
           - nixpkgs-unstable
           - nixos-unstable
           - nixos-26.05 # latest stable release, bump when a new one branches off
@@ -40,7 +40,7 @@ jobs:
           nix build --print-build-logs --builders "" "${override[@]}"
 
       - name: Smoke test
-        run: ./result/bin/nix-pr-patches
+        run: ./result/bin/nix-pr-patches --help
 
       - name: Attest build provenance
         uses: actions/attest@v4

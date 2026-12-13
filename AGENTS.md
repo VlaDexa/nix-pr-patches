@@ -1,16 +1,41 @@
 # Nix PR patch utility
 
-A CLI app that manages nixpkgs patches in flake.nix.
+A CLI app that manages nixpkgs patches in flake.nix. Written in Rust: clap
+for the CLI (and its shell completions), tokio + reqwest for the GitHub API,
+simd-json for all JSON, the `git` CLI for the merged-check fallback. Built
+with crane (`flake.nix`).
 
-## Startup: required tools
-1. Before any command, check that `curl` is on `PATH` (an executable of that
-   name exists in one of its directories).
-2. If it is missing, print `error: required tool not found in PATH: curl` and
-   exit with status 1 without touching any file.
-3. `git` is only the fallback for the merged check, so it is not checked here;
-   the git fallback checks for it when it runs (see trim step 4).
+## Code layout
+- `src/flake.rs`: pure line-based parsing/editing of flake.nix.
+- `src/lock.rs`: the locked nixpkgs from flake.lock.
+- `src/merged.rs`: the merged check (github api, git fallback).
+- `src/commands.rs`: the commands (file IO and output).
+- `src/main.rs`: the clap CLI and completions.
+- Unit tests live next to the code; `tests/cli.rs` runs the binary end to
+  end against temp flakes and a mock api (wiremock). Every command needs
+  tests in both.
+- Clippy runs with `pedantic` and `nursery` (`[lints.clippy]` in Cargo.toml)
+  and warnings denied in CI and `nix flake check`: fix lints rather than
+  allowing them.
 
-## Adding a patch: `nix-pr-patches <PR_NUMBER> [NAME]`
+## Startup
+1. Before parsing arguments, handle shell completion requests
+   (`COMPLETE=<shell>`, clap_complete's `CompleteEnv`).
+2. Usage errors (missing/invalid arguments, a flag given twice, a NAME that
+   is not made of Nix identifier characters) exit with status 2. Command
+   errors print `error: ...` and exit with status 1.
+3. No external tool is required up front; `git` is only the fallback for the
+   merged check, which checks for it when it runs (see trim step 4).
+
+## Environment
+- `GITHUB_TOKEN`: sent to the github api if set (higher rate limit).
+- `NIX_PR_PATCHES_NIXPKGS_REPO`: where the git fallback keeps its repo.
+- `NIX_PR_PATCHES_GITHUB_API` (default
+  `https://api.github.com/repos/NixOS/nixpkgs`) and
+  `NIX_PR_PATCHES_NIXPKGS_URL` (default `https://github.com/NixOS/nixpkgs`):
+  where the merged check goes; used by the tests to stay off the network.
+
+## Adding a patch: `nix-pr-patches <PR_NUMBER> [NAME] [--post TARGET] [--pre TARGET]`
 1. We need to find inputs and find their start and end.
 2. First cli argument should be a number that represents the github PR number.
    An optional second argument names the input `nixpkgs-patch-${NAME}` instead
@@ -66,7 +91,7 @@ nixpkgs-patch-${PR_NUMBER} = {
    `bcachefs-nixpkgs-patch-429126`) are not managed and are never touched.
    The PR number of a block is read from its patch url (input names can be
    arbitrary), falling back to digits in the name.
-2. Read flake.lock (parsed with `Lean.Data.Json` / `FromJson` / `ToJson`) to
+2. Read flake.lock (parsed with simd-json) to
    find the locked nixpkgs revision and branch. Only the root flake's own
    inputs (`nodes.root.inputs`, in either lock format) are considered, so a
    transitive dependency named `nixpkgs` is never picked. Among the root
@@ -81,28 +106,31 @@ nixpkgs-patch-${PR_NUMBER} = {
    branches), and if the lock has no `locked.rev`, the abbreviated revision
    at the end of the release directory name
    (`nixos-27.05pre1131287.78cc855faf43`) is used.
-3. For each patch PR, ask the public github api whether the PR was merged
+3. For each patch PR (concurrently, up to 8 at a time; results are
+   reported in file order), ask the public github api whether the PR was merged
    (`pulls/{PR}` -> `merged_at` / `merge_commit_sha`) and whether its merge
    commit is contained in the locked revision (`compare/{mergeCommit}...{rev}`:
    `ahead`/`identical` means contained, `behind`/`diverged` means not).
-   `GITHUB_TOKEN` is sent along if set (higher rate limit).
-4. If the api is unavailable, fall back to git the way nixpkgs PR checkers
+   `GITHUB_TOKEN` is sent along if set (higher rate limit). If `pulls` itself
+   fails, the status is undetermined.
+4. If the compare endpoint is unavailable, fall back to git the way nixpkgs PR checkers
    do (cf. nixpk.gs): a persistent local repo with only the commit graph
    (`--filter=tree:0`, no trees or blobs), kept at
    `$XDG_CACHE_HOME/nix-pr-patches/nixpkgs` (override with
    `NIX_PR_PATCHES_NIXPKGS_REPO`), updated incrementally each run, queried
    with `git merge-base --is-ancestor`. No whole-nixpkgs download. If `git`
-   is not on `PATH`, warn and leave the status undetermined.
+   is not on `PATH`, warn and leave the status undetermined. Fallback runs
+   are serialized, since they share the repo.
 5. Remove the inputs whose PRs were merged into the locked revision. Keep
-   anything whose status could not be determined. Afterwards run
-   `nix flake lock` to clean up flake.lock.
+   anything whose status could not be determined. Afterwards tell the user
+   to run `nix flake lock` to clean up flake.lock. A missing or unusable
+   flake.lock is an error (when there are patch inputs to check).
 
 If the agent is changing program steps, AGENTS.md should be updated to reflect that.
 
 ## Shell completions
-`completions/` holds bash (`nix-pr-patches.bash`), zsh (`_nix-pr-patches`) and
-fish (`nix-pr-patches.fish`) completions, installed by the flake package via
-`installShellFiles`. They complete `list`/`trim` as the first argument, the
-`--pre`/`--post` flags (each offered once) after a PR number, and the inputs
-printed by `nix-pr-patches list` as their targets. Keep them in sync when
-commands or flags change.
+Generated by clap_complete's dynamic engine (`CompleteEnv`): the shell
+registration script (`COMPLETE=bash|zsh|fish nix-pr-patches`) calls back
+into the binary for candidates. They complete `list`/`trim`, the flags, and
+the patch inputs of `./flake.nix` as `--pre`/`--post` targets. The flake
+package installs the bash, zsh and fish registration scripts.

@@ -1,6 +1,7 @@
 # nix-pr-patches
 
-A CLI that manages `nixpkgs-patch-*` inputs in `flake.nix`.
+A CLI that manages `nixpkgs-patch-*` inputs (for
+[nixpkgs-patcher](https://github.com/gepbird/nixpkgs-patcher)) in `flake.nix`.
 
 ```
 nix-pr-patches <PR_NUMBER> [NAME] [--post TARGET] [--pre TARGET]   add a patch input for the PR
@@ -14,10 +15,22 @@ after it; give both to put it between two patches. If the plain name doesn't sor
 it becomes `<post>-1-<NAME>`, or `<pre>-0-<NAME>` with the `--pre` target renamed to
 `<pre>-1`. Run `nix flake lock` afterwards.
 
+Set `GITHUB_TOKEN` for a higher GitHub API rate limit.
+
 ## Shell completions
 
-bash, zsh and fish completions live in `completions/` and are installed by the Nix
-package. They complete `list`/`trim`, the `--pre`/`--post` flags, and the patch inputs
-of `./flake.nix` as targets (read via `nix-pr-patches list`).
+The Nix package installs bash, zsh and fish completions. They complete commands,
+flags, and the patch inputs of `./flake.nix` as `--pre`/`--post` targets. Without
+Nix, register them yourself:
+
+```sh
+source <(COMPLETE=bash nix-pr-patches)       # bash
+source <(COMPLETE=zsh nix-pr-patches)        # zsh
+COMPLETE=fish nix-pr-patches | source        # fish
+```
+
+## Building
+
+`nix build`, or `cargo build --release` (tests: `cargo test`).
 
 This is a piece of vibecoded straight up bullshit. It works, probably.

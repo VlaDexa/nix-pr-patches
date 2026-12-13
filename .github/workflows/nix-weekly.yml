@@ -37,7 +37,7 @@ jobs:
           nix build --print-build-logs --builders "" "${override[@]}"
 
       - name: Smoke test
-        run: ./result/bin/nix-pr-patches
+        run: ./result/bin/nix-pr-patches --help
 
       - name: Attest build provenance
         uses: actions/attest@v4
