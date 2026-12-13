@@ -1,11 +1,11 @@
 name = "nix-pr-patches"
-version = "0.1.0"
+version = "0.2.0"
 defaultTargets = ["nix-pr-patches", "test"]
 testDriver = "test"
 
 [[lean_lib]]
 name = "NixPrPatches"
-roots = ["NixPrPatches", "Trim"]
+roots = ["NixPrPatches", "Trim", "Manage"]
 
 [[lean_exe]]
 name = "nix-pr-patches"
