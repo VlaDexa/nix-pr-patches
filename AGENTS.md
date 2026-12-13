@@ -139,6 +139,10 @@ changie new --kind Fixed --body "One line, written for users."
 Kinds: Added, Changed, Deprecated, Removed, Fixed, Security. Fragments go to
 `.changes/unreleased/`; never edit `CHANGELOG.md` by hand, it is generated.
 Refactors, tests and CI-only changes need no fragment.
+On pull requests, the `Changelog fragment` workflow fails when `src/`,
+`Cargo.toml` or `flake.nix` change without a new fragment; label the PR
+`no changelog` when the change is not user-visible. Dependabot PRs are
+exempt.
 
 ## Releasing
 1. `changie batch auto` (or an explicit version; while in 0.x, Changed and
