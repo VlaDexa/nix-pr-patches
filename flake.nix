@@ -36,15 +36,27 @@
             overlays = [ (lean4-nix.readToolchainFile ./lean-toolchain) ];
           };
 
-          packages.default = lake2nix.mkPackage {
-            name = "nix-pr-patches";
-            src = ./.;
-            propagatedBuildInputs = [
-              pkgs.curl
-              pkgs.git
-            ];
-            installArtifacts = false;
-          };
+          # mkPackage sets nativeBuildInputs itself, so the completions are
+          # added on the finished derivation
+          packages.default =
+            (lake2nix.mkPackage {
+              name = "nix-pr-patches";
+              src = ./.;
+              propagatedBuildInputs = [
+                pkgs.curl
+                pkgs.git
+              ];
+              installArtifacts = false;
+            }).overrideAttrs
+              (old: {
+                nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.installShellFiles ];
+                postInstall = (old.postInstall or "") + ''
+                  installShellCompletion --cmd nix-pr-patches \
+                    --bash completions/nix-pr-patches.bash \
+                    --zsh completions/_nix-pr-patches \
+                    --fish completions/nix-pr-patches.fish
+                '';
+              });
 
           devShells.default = pkgs.mkShell {
             packages = with pkgs.lean; [ lean-all ];

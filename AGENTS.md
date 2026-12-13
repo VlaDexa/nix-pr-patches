@@ -98,3 +98,11 @@ nixpkgs-patch-${PR_NUMBER} = {
    `nix flake lock` to clean up flake.lock.
 
 If the agent is changing program steps, AGENTS.md should be updated to reflect that.
+
+## Shell completions
+`completions/` holds bash (`nix-pr-patches.bash`), zsh (`_nix-pr-patches`) and
+fish (`nix-pr-patches.fish`) completions, installed by the flake package via
+`installShellFiles`. They complete `list`/`trim` as the first argument, the
+`--pre`/`--post` flags (each offered once) after a PR number, and the inputs
+printed by `nix-pr-patches list` as their targets. Keep them in sync when
+commands or flags change.
