@@ -5,9 +5,12 @@ updates:
     directory: /
     schedule:
       interval: monthly
-    ignore:
-      # nixpkgs follows lean4-nix's nixpkgs, so it must not be updated directly
-      - dependency-name: nixpkgs
+
+  # Rust crates (Cargo.lock)
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
 
   # GitHub Actions used in workflows
   - package-ecosystem: github-actions
