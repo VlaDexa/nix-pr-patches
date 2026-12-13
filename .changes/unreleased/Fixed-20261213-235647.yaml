@@ -1,3 +1,0 @@
-kind: Fixed
-body: When `--pre` renames its target, the input is renamed in flake.lock too, so `nix flake lock` keeps its pinned patch instead of fetching it again (and possibly getting a newer version of the PR). After any add, the tool now tells you to run `nix flake lock`.
-time: 2026-12-13T23:56:47.741313358+01:00

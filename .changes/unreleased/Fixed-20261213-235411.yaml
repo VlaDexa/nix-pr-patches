@@ -1,3 +1,0 @@
-kind: Fixed
-body: 'Patch inputs with `.diff` urls (`.../pull/N.diff`, as nixpkgs-patcher''s README writes them) are recognized as PR patches: `list` shows their PR, `trim` checks them, `add` no longer adds the PR a second time, and they work as `--pre`/`--post` targets.'
-time: 2026-12-13T23:54:11.038005677+01:00
