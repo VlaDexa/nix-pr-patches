@@ -79,7 +79,7 @@ fn allowed_targets(inputs: Vec<ManagedInput>, flag: Flag, words: &[String]) -> V
 }
 
 /// Completions for `flag`'s target while `current` is being typed, from the
-/// flake's `lines` and the command line `words`. What is offered depends on
+/// flake source `src` and the command line `words`. What is offered depends on
 /// what is typed:
 ///
 /// - digits: PR numbers (only ones patched by a single input, so they
@@ -89,13 +89,8 @@ fn allowed_targets(inputs: Vec<ManagedInput>, flag: Flag, words: &[String]) -> V
 ///
 /// Candidates are in application order.
 #[must_use]
-pub fn target_candidates(
-    lines: &[String],
-    flag: Flag,
-    current: &str,
-    words: &[String],
-) -> Vec<Candidate> {
-    let all = flake::in_application_order(flake::find_managed_inputs(lines));
+pub fn target_candidates(src: &str, flag: Flag, current: &str, words: &[String]) -> Vec<Candidate> {
+    let all = flake::in_application_order(flake::find_managed_inputs(src).unwrap_or_default());
     let pr_help = |i: &ManagedInput| i.pr.map_or_else(|| "patch".into(), |n| format!("PR #{n}"));
     let unique_pr = |n: u64| all.iter().filter(|i| i.pr == Some(n)).count() == 1;
     let inputs = allowed_targets(all.clone(), flag, words);
@@ -136,27 +131,24 @@ pub fn target_candidates(
 mod tests {
     use super::*;
 
-    fn lines() -> Vec<String> {
-        [
-            "  inputs = {",
-            "    nixpkgs-patch-20000.url = \"https://github.com/NixOS/nixpkgs/pull/20000.patch\";",
-            "    nixpkgs-patch-12345.url = \"https://github.com/NixOS/nixpkgs/pull/12345.patch\";",
-            "    nixpkgs-patch-fix-foo.url = \"https://github.com/NixOS/nixpkgs/pull/12399.patch\";",
-            "    nixpkgs-patch-dup-a.url = \"https://github.com/NixOS/nixpkgs/pull/777.patch\";",
-            "    nixpkgs-patch-dup-b.url = \"https://github.com/NixOS/nixpkgs/pull/777.patch\";",
-            "    bcachefs-nixpkgs-patch-1.url = \"https://github.com/NixOS/nixpkgs/pull/1.patch\";",
-            "  };",
-        ]
-        .map(String::from)
-        .to_vec()
-    }
+    const SRC: &str = r#"{
+  inputs = {
+    nixpkgs-patch-20000.url = "https://github.com/NixOS/nixpkgs/pull/20000.patch";
+    nixpkgs-patch-12345.url = "https://github.com/NixOS/nixpkgs/pull/12345.patch";
+    nixpkgs-patch-fix-foo.url = "https://github.com/NixOS/nixpkgs/pull/12399.patch";
+    nixpkgs-patch-dup-a.url = "https://github.com/NixOS/nixpkgs/pull/777.patch";
+    nixpkgs-patch-dup-b.url = "https://github.com/NixOS/nixpkgs/pull/777.patch";
+    bcachefs-nixpkgs-patch-1.url = "https://github.com/NixOS/nixpkgs/pull/1.patch";
+  };
+}
+"#;
 
     fn words(ws: &[&str]) -> Vec<String> {
         ws.iter().map(|w| (*w).to_owned()).collect()
     }
 
     fn values(flag: Flag, current: &str, ws: &[&str]) -> Vec<String> {
-        target_candidates(&lines(), flag, current, &words(ws))
+        target_candidates(SRC, flag, current, &words(ws))
             .into_iter()
             .map(|c| c.value)
             .collect()
@@ -195,7 +187,7 @@ mod tests {
             values(Flag::Pre, "nixpkgs-patch-d", &[]),
             ["nixpkgs-patch-dup-a", "nixpkgs-patch-dup-b"]
         );
-        let c = &target_candidates(&lines(), Flag::Pre, "", &[])[0];
+        let c = &target_candidates(SRC, Flag::Pre, "", &[])[0];
         assert_eq!(c.help, "PR #12345");
     }
 
@@ -207,7 +199,7 @@ mod tests {
             Vec::<String>::new(),
             "ambiguous PR numbers are left out"
         );
-        let c = &target_candidates(&lines(), Flag::Post, "2", &[])[0];
+        let c = &target_candidates(SRC, Flag::Post, "2", &[])[0];
         assert_eq!(
             (c.value.as_str(), c.help.as_str()),
             ("20000", "nixpkgs-patch-20000")

@@ -1,0 +1,3 @@
+kind: Added
+body: flake.nix is now parsed as Nix (rnix), so inputs written as top-level `inputs.<name>.url = ...;` entries, quoted names and inputs split over several entries are understood, and braces in comments or strings no longer confuse block detection. Edits keep the rest of the file as written.
+time: 2026-12-13T23:51:29.73910049+01:00

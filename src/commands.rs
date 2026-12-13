@@ -9,15 +9,14 @@ use std::path::Path;
 /// How many PRs `trim` checks at once.
 const CONCURRENT_CHECKS: usize = 8;
 
-fn read_lines(path: &Path) -> Result<Vec<String>, String> {
+fn read_text(path: &Path) -> Result<String, String> {
     let s = std::fs::read_to_string(path)
         .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    Ok(s.lines().map(str::to_owned).collect())
+    Ok(s)
 }
 
-fn write_lines(path: &Path, lines: &[String]) -> Result<(), String> {
-    std::fs::write(path, lines.join("\n") + "\n")
-        .map_err(|e| format!("could not write {}: {e}", path.display()))
+fn write_text(path: &Path, text: &str) -> Result<(), String> {
+    std::fs::write(path, text).map_err(|e| format!("could not write {}: {e}", path.display()))
 }
 
 /// The locked nixpkgs from `lock_path`, warning about several candidates.
@@ -78,8 +77,8 @@ pub async fn add(
 ) -> Result<(), String> {
     let pr = opts.pr;
     let name = opts.name.clone().unwrap_or_else(|| pr.to_string());
-    let lines = read_lines(flake_path)?;
-    if !flake::has_nixpkgs_patcher(&lines) {
+    let src = read_text(flake_path)?;
+    if !flake::has_nixpkgs_patcher(&src) {
         eprintln!(
             "warning: {} does not reference gepbird/nixpkgs-patcher, so patch inputs will not be applied",
             flake_path.display()
@@ -89,7 +88,8 @@ pub async fn add(
     if ordered {
         // reject bad targets before asking github anything
         flake::resolve_order(
-            &flake::find_managed_inputs(&lines),
+            &flake::find_managed_inputs(&src)
+                .map_err(|e| format!("{}: {e}", flake_path.display()))?,
             opts.post.as_deref(),
             opts.pre.as_deref(),
         )?;
@@ -102,9 +102,9 @@ pub async fn add(
         return Ok(());
     }
     let result = if ordered {
-        flake::apply_patch_ordered(&name, pr, opts.post.as_deref(), opts.pre.as_deref(), &lines)
+        flake::apply_patch_ordered(&name, pr, opts.post.as_deref(), opts.pre.as_deref(), &src)
     } else {
-        flake::apply_patch(&name, pr, &lines)
+        flake::apply_patch(&name, pr, &src)
     }
     .map_err(|e| format!("{e} in {}", flake_path.display()))?;
     let flake_name = flake_path.display();
@@ -113,18 +113,18 @@ pub async fn add(
             println!("PR {pr} is already in {flake_name} ({url}), nothing to do");
         }
         AddResult::Added {
-            lines,
+            text,
             name,
             renamed,
         } => {
-            write_lines(flake_path, &lines)?;
+            write_text(flake_path, &text)?;
             match renamed {
                 None => println!("added {name} to {flake_name}"),
                 Some((old, new)) => {
                     println!(
                         "added {name} to {flake_name}, renamed {old} to {new} so it is applied first"
                     );
-                    if lines.iter().any(|l| flake::contains_ident(l, &old)) {
+                    if flake::mentions_ident(&text, &old) {
                         eprintln!(
                             "warning: {flake_name} still mentions {old}, update those references to {new}"
                         );
@@ -143,7 +143,10 @@ pub async fn add(
 ///
 /// When flake.nix cannot be read.
 pub fn list(flake_path: &Path) -> Result<Vec<String>, String> {
-    let inputs = flake::in_application_order(flake::find_managed_inputs(&read_lines(flake_path)?));
+    let inputs = flake::in_application_order(
+        flake::find_managed_inputs(&read_text(flake_path)?)
+            .map_err(|e| format!("{}: {e}", flake_path.display()))?,
+    );
     Ok(if inputs.is_empty() {
         vec![format!(
             "no nixpkgs-patch inputs in {}",
@@ -162,8 +165,9 @@ pub fn list(flake_path: &Path) -> Result<Vec<String>, String> {
 /// When flake.nix or flake.lock cannot be read, flake.lock has no
 /// NixOS/nixpkgs input, or flake.nix cannot be written.
 pub async fn trim(checker: &Checker, flake_path: &Path, lock_path: &Path) -> Result<(), String> {
-    let lines = read_lines(flake_path)?;
-    let blocks: Vec<_> = flake::find_managed_inputs(&lines)
+    let src = read_text(flake_path)?;
+    let blocks: Vec<_> = flake::find_managed_inputs(&src)
+        .map_err(|e| format!("{}: {e}", flake_path.display()))?
         .into_iter()
         .filter_map(|b| Some((b.pr?, b)))
         .collect();
@@ -202,7 +206,7 @@ pub async fn trim(checker: &Checker, flake_path: &Path, lock_path: &Path) -> Res
         println!("nothing to trim");
         return Ok(());
     }
-    write_lines(flake_path, &flake::remove_blocks(&lines, &remove))?;
+    write_text(flake_path, &flake::remove_inputs(&src, &remove))?;
     println!(
         "trimmed {} patch input(s) from {}",
         remove.len(),

@@ -68,12 +68,11 @@ fn complete_targets(flag: Flag, current: &OsStr) -> Vec<CompletionCandidate> {
     let Ok(contents) = std::fs::read_to_string(FLAKE) else {
         return vec![];
     };
-    let lines: Vec<String> = contents.lines().map(str::to_owned).collect();
     let args: Vec<String> = std::env::args_os()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     let words = complete::command_line_words(&args);
-    complete::target_candidates(&lines, flag, &current.to_string_lossy(), &words)
+    complete::target_candidates(&contents, flag, &current.to_string_lossy(), &words)
         .into_iter()
         .map(|c| CompletionCandidate::new(c.value).help(Some(c.help.into())))
         .collect()
