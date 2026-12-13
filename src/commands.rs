@@ -129,9 +129,19 @@ pub async fn add(
                             "warning: {flake_name} still mentions {old}, update those references to {new}"
                         );
                     }
-                    println!("run `nix flake lock` to update flake.lock for the renamed input");
+                    let lock_renamed = std::fs::read_to_string(lock_path)
+                        .ok()
+                        .and_then(|c| lock::rename_root_input(&c, &old, &new));
+                    if let Some(lock_text) = lock_renamed {
+                        write_text(lock_path, &lock_text)?;
+                        println!(
+                            "renamed {old} to {new} in {} too, so it keeps its pin",
+                            lock_path.display()
+                        );
+                    }
                 }
             }
+            println!("run `nix flake lock` to lock the new input");
         }
     }
     Ok(())
