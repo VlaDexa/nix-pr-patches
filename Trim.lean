@@ -58,7 +58,7 @@ def patchNameOfLine (line : String) : Option String :=
   let pfx := String.ofList (cs.drop indent.length |>.take patchPrefix.length)
   if pfx == patchPrefix then
     let rest := cs.drop (indent.length + patchPrefix.length)
-    some (String.ofList (List.takeWhile (fun c => !c.isWhitespace && c != '=' && c != '{') rest))
+    some (String.ofList (List.takeWhile (fun c => !c.isWhitespace && c != '=' && c != '{' && c != '.') rest))
   else none
 
 /-- If `line` starts a patch input block, the PR number encoded in the input
@@ -453,29 +453,6 @@ def prMergedIntoLock (lockPath : String) (pr : Nat) : IO (Option Bool) := do
         let name := (nixpkgsNode j |>.map fun p => p.1).getD "nixpkgs"
         warnMultipleNixpkgs j name
         patchInRev (nixpkgsRef j |>.getD "master") pr rev
-
-/-- The add command's decision logic, parameterized over the merged check
-for testability: warns when the flake does not reference nixpkgs-patcher,
-skips the add when the PR is already merged into the locked nixpkgs, and
-otherwise adds the patch input (named `nixpkgs-patch-<name>`) as usual. -/
-def addPatchCommandWith (mergedCheck : Nat → IO (Option Bool)) (flakePath : String)
-    (name : String) (pr : String) : IO Unit := do
-  let n := (pr.toNat?).get!
-  let lines ← IO.FS.lines flakePath
-  if !(hasNixpkgsPatcher lines) then
-    IO.eprintln (s!"warning: {flakePath} does not reference gepbird/nixpkgs-patcher," ++
-      " so patch inputs will not be applied")
-  match ← mergedCheck n with
-  | some true =>
-    IO.println (s!"PR {n} is already merged into the locked nixpkgs, nothing to add" ++
-      " (run `nix-pr-patches trim` to clean up existing patch inputs)")
-  | _ => addPatchFile flakePath name pr
-
-/-- Adds a patch input for `pr` to `flakePath`, unless the PR is already
-merged into the nixpkgs revision locked in `lockPath`. The input is named
-`nixpkgs-patch-<name>`. -/
-def addPatchCommand (flakePath lockPath : String) (name : String) (pr : String) : IO Unit :=
-  addPatchCommandWith (fun n => prMergedIntoLock lockPath n) flakePath name pr
 
 /-- Removes patch inputs whose PRs are merged into the locked nixpkgs
 revision. -/

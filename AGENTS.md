@@ -34,7 +34,27 @@ nixpkgs-patch-${PR_NUMBER} = {
     flake = false;
 };
 ```
-7. Done
+7. With `--pre TARGET` (anywhere in the arguments) the new patch must be
+   applied before TARGET. TARGET is a PR number (matched against the
+   inputs' patch urls) or a managed input name, with or without the
+   `nixpkgs-patch-` prefix; an unknown or ambiguous target is an error,
+   checked before the merged check. nixpkgs-patcher applies patches in
+   alphabetical order of input name, so ordering is done by naming:
+   - if `nixpkgs-patch-${NAME}` already sorts before the target, it is used
+     as is and nothing is renamed;
+   - otherwise the new input is named `<target>-0-${NAME}` and the target is
+     renamed to `<target>-1`, so both keep the target's place relative to
+     all other patches. Warn if the old target name is still mentioned
+     elsewhere in flake.nix, and tell the user to run `nix flake lock`.
+   The new block is inserted directly above the target's block.
+8. Done
+
+## Listing patches: `nix-pr-patches list`
+1. Find all managed `nixpkgs-patch-*` inputs (also ones whose url is not a
+   PR patch, and single-line `nixpkgs-patch-x.url = ...` forms).
+2. Print them in application order (sorted by name, as nixpkgs-patcher
+   applies them), one per line: input name, `#PR` (or `-`), url (or `-`),
+   in aligned columns. With none, say so.
 
 ## Trimming merged patches: `nix-pr-patches trim`
 1. Find all `nixpkgs-patch-*` inputs in flake.nix (start and end of each block).

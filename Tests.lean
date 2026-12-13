@@ -1,12 +1,13 @@
 import Lean.Data.Json
 import NixPrPatches
 import Trim
+import Manage
 
 open Lean
 
 /-! # Tests for nix-pr-patches
 
-Tests the two scenarios from AGENTS.md against dummy flake.nix contents in a
+Tests the scenarios from AGENTS.md against dummy flake.nix contents in a
 temp directory:
 
 1. a new PR gets its input block inserted into the inputs section;
@@ -604,6 +605,116 @@ def testIsOnPath : IO Unit := do
   check (← isOnPath "sh") "sh found on PATH"
   check (!(← isOnPath "nix-pr-patches-no-such-tool")) "missing tool not found on PATH"
 
+
+/-- A flake.nix with several managed inputs written in different forms, plus
+an unmanaged one. -/
+def listLines : Array String :=
+  #[
+    "{",
+    "  inputs = {",
+    "    nixpkgs-patch-20000 = {",
+    "        url = \"https://github.com/NixOS/nixpkgs/pull/20000.patch\";",
+    "        flake = false;",
+    "    };",
+    "    bcachefs-nixpkgs-patch-429126.url = \"https://github.com/NixOS/nixpkgs/pull/429126.patch\";",
+    "    nixpkgs-patch-12345 = {",
+    "        url = \"https://github.com/NixOS/nixpkgs/pull/12345.patch\";",
+    "        flake = false;",
+    "    };",
+    "    nixpkgs-patch-fix-foo.url = \"https://github.com/NixOS/nixpkgs/commit/abc.diff\";",
+    "  };",
+    "  outputs = { ... }: { };",
+    "}"
+  ]
+
+/-- `list` finds every managed input (also ones without a PR), in
+application (name) order, with name, PR and url. -/
+def testListPatches : IO Unit := do
+  let inputs := inApplicationOrder (findManagedInputs listLines)
+  check (inputs.map (·.name) ==
+      ["nixpkgs-patch-12345", "nixpkgs-patch-20000", "nixpkgs-patch-fix-foo"])
+    s!"list order: {inputs.map (·.name)}"
+  check (inputs.map (·.pr) == [some 12345, some 20000, none]) "list PRs"
+  check (inputs.getLast?.bind (·.url) == some "https://github.com/NixOS/nixpkgs/commit/abc.diff")
+    "url of a single-line input"
+  check (formatList inputs == [
+      "nixpkgs-patch-12345    #12345  https://github.com/NixOS/nixpkgs/pull/12345.patch",
+      "nixpkgs-patch-20000    #20000  https://github.com/NixOS/nixpkgs/pull/20000.patch",
+      "nixpkgs-patch-fix-foo  -       https://github.com/NixOS/nixpkgs/commit/abc.diff"])
+    s!"list format: {formatList inputs}"
+
+/-- `--pre` targets resolve by PR number or by (short or full) input name. -/
+def testResolveTarget : IO Unit := do
+  let inputs := findManagedInputs listLines
+  let nameOf (t : String) := match resolveTarget inputs t with
+    | .ok i => some i.name
+    | .error _ => none
+  check (nameOf "12345" == some "nixpkgs-patch-12345") "by PR"
+  check (nameOf "fix-foo" == some "nixpkgs-patch-fix-foo") "by short name"
+  check (nameOf "nixpkgs-patch-20000" == some "nixpkgs-patch-20000") "by full name"
+  check (nameOf "429126" == none) "unmanaged inputs are not targets"
+  check (nameOf "1" == none) "missing target"
+
+/-- Runs `applyPatchPre` and returns the new lines, failing otherwise. -/
+def preLines (name pr target : String) (lines : Array String) :
+    IO (Array String × String × Option (String × String)) :=
+  match applyPatchPre name pr target lines with
+  | .added ls n r => pure (ls, n, r)
+  | .present _ => throw (IO.userError "unexpected: present")
+  | .error e => throw (IO.userError s!"unexpected error: {e}")
+
+/-- `--pre` with a name that sorts after the target nests the new input
+under the target and renames the target, so the new one is applied first
+and both keep their place relative to the other patches. -/
+def testPreNests : IO Unit := do
+  let (ls, n, r) ← preLines "99999" "99999" "12345" listLines
+  check (n == "nixpkgs-patch-12345-0-99999") s!"new name: {n}"
+  check (r == some ("nixpkgs-patch-12345", "nixpkgs-patch-12345-1")) "target renamed"
+  let i := findLine ls.toList (· == "    nixpkgs-patch-12345-0-99999 = {")
+  let j := findLine ls.toList (· == "    nixpkgs-patch-12345-1 = {")
+  check (i.isSome && j == i.map (· + 4)) "new block right above the renamed target"
+  check (ls.contains "        url = \"https://github.com/NixOS/nixpkgs/pull/99999.patch\";")
+    "new block url"
+  let order := (inApplicationOrder (findManagedInputs ls)).map (·.name)
+  check (order == ["nixpkgs-patch-12345-0-99999", "nixpkgs-patch-12345-1",
+      "nixpkgs-patch-20000", "nixpkgs-patch-fix-foo"]) s!"application order: {order}"
+  -- a second --pre on the same PR nests again and still lands right before it
+  let (ls2, n2, _) ← preLines "88888" "88888" "12345" ls
+  check (n2 == "nixpkgs-patch-12345-1-0-88888") s!"second new name: {n2}"
+  let order2 := (inApplicationOrder (findManagedInputs ls2)).map (·.name)
+  check (order2.take 3 == ["nixpkgs-patch-12345-0-99999", "nixpkgs-patch-12345-1-0-88888",
+      "nixpkgs-patch-12345-1-1"]) s!"second application order: {order2}"
+
+/-- `--pre` with a name that already sorts before the target renames nothing. -/
+def testPreNoRename : IO Unit := do
+  let (ls, n, r) ← preLines "100" "100" "20000" listLines
+  check (n == "nixpkgs-patch-100" && r == none) "plain name kept, target untouched"
+  let i := findLine ls.toList (· == "    nixpkgs-patch-100 = {")
+  let j := findLine ls.toList (· == "    nixpkgs-patch-20000 = {")
+  check (i.isSome && j == i.map (· + 4)) "new block right above the target"
+
+/-- `--pre` refuses a missing target and does nothing for a present PR. -/
+def testPreErrors : IO Unit := do
+  match applyPatchPre "1" "1" "424242" listLines with
+  | .error _ => pure ()
+  | _ => throw (IO.userError "missing target must be an error")
+  match applyPatchPre "20000" "20000" "12345" listLines with
+  | .present _ => pure ()
+  | _ => throw (IO.userError "present PR must be left alone")
+
+/-- `containsIdent` matches whole identifiers only. -/
+def testContainsIdent : IO Unit := do
+  check (containsIdent "inputs.nixpkgs-patch-1 x" "nixpkgs-patch-1") "whole word"
+  check (!containsIdent "nixpkgs-patch-12 = {" "nixpkgs-patch-1") "prefix of a longer name"
+  check (!containsIdent "nixpkgs-patch-1-1 = {" "nixpkgs-patch-1") "dashed continuation"
+
+/-- The add command with `pre` writes the file through `addPatchPreFile`. -/
+def testAddCommandPre : IO Unit := do
+  withDummyFlake dummyFlakeWithPatch fun path => do
+    addPatchCommandWith (fun _ => pure (some false)) path "99999" "99999" (some "12345")
+    let ls ← IO.FS.lines path
+    check (ls.contains "    nixpkgs-patch-12345-0-99999 = {") "new nested input"
+    check (ls.contains "    nixpkgs-patch-12345-1 = {") "renamed target"
 def main : IO Unit := do
   testAddNewPatch
   testAlreadyPresent
@@ -634,4 +745,11 @@ def main : IO Unit := do
   testHasNixpkgsPatcher
   testAddStillAddsWithoutPatcher
   testIsOnPath
+  testListPatches
+  testResolveTarget
+  testPreNests
+  testPreNoRename
+  testPreErrors
+  testContainsIdent
+  testAddCommandPre
   IO.println "all tests passed"
