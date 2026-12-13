@@ -523,3 +523,40 @@ fn completion_narrows_by_the_other_flag() {
         Vec::<String>::new()
     );
 }
+
+#[test]
+fn commands_work_on_flat_inputs() {
+    let flat = r#"{
+  # top-level inputs.<name> entries, with { braces } in a comment
+  inputs.nixpkgs-patcher.url = "github:gepbird/nixpkgs-patcher";
+  inputs.nixpkgs-patch-12345.url = "https://github.com/NixOS/nixpkgs/pull/12345.patch";
+  inputs.nixpkgs-patch-12345.flake = false;
+  outputs = _: { };
+}
+"#;
+    let env = Env::new(flat, None);
+    assert_eq!(
+        stdout(&env.run(&["list"])),
+        "nixpkgs-patch-12345  #12345  https://github.com/NixOS/nixpkgs/pull/12345.patch\n"
+    );
+    assert_ok(&env.run(&["30000"]));
+    assert!(env.flake().contains(
+        "  inputs.nixpkgs-patch-12345.flake = false;\n  inputs.nixpkgs-patch-30000 = {\n"
+    ));
+    assert!(env.flake().contains("with { braces } in a comment"));
+    assert!(stdout(&env.run(&["12345"])).contains("already in flake.nix"));
+}
+
+#[test]
+fn unparsable_flake_is_an_error() {
+    let env = Env::new("{ inputs = { ", None);
+    for args in [&["1"][..], &["list"], &["trim"]] {
+        let o = env.run(args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&o).contains("could not parse"),
+            "{args:?}: {}",
+            stderr(&o)
+        );
+    }
+}

@@ -6,7 +6,9 @@ simd-json for all JSON, the `git` CLI for the merged-check fallback. Built
 with crane (`flake.nix`).
 
 ## Code layout
-- `src/flake.rs`: pure line-based parsing/editing of flake.nix.
+- `src/flake.rs`: parsing/editing of flake.nix with rnix (a lossless Nix
+  syntax tree): edits are splices at node ranges, so formatting and
+  comments outside an edit are kept.
 - `src/lock.rs`: the locked nixpkgs from flake.lock.
 - `src/merged.rs`: the merged check (github api, git fallback).
 - `src/commands.rs`: the commands (file IO and output).
@@ -37,7 +39,13 @@ with crane (`flake.nix`).
   where the merged check goes; used by the tests to stay off the network.
 
 ## Adding a patch: `nix-pr-patches <PR_NUMBER> [NAME] [--post TARGET] [--pre TARGET]`
-1. We need to find inputs and find their start and end.
+1. Parse flake.nix with rnix (a syntax error is an error) and find the
+   managed inputs. Inputs may be written in an `inputs = { ... };` block or
+   as top-level `inputs.<name>... = ...;` entries, with plain or quoted
+   names, and one input may be spread over several entries
+   (`x.url = ...; x.flake = false;`). A new input is written in the style of
+   its neighbours: at the end of the `inputs` block, or after the last
+   top-level `inputs.` entry.
 2. First cli argument should be a number that represents the github PR number.
    An optional second argument names the input `nixpkgs-patch-${NAME}` instead
    of `nixpkgs-patch-${PR_NUMBER}` (the url still uses the PR number).
@@ -87,7 +95,8 @@ nixpkgs-patch-${PR_NUMBER} = {
    in aligned columns. With none, say so.
 
 ## Trimming merged patches: `nix-pr-patches trim`
-1. Find all `nixpkgs-patch-*` inputs in flake.nix (start and end of each block).
+1. Find all `nixpkgs-patch-*` inputs in flake.nix (all entries of each, as
+   in add step 1).
    Inputs whose name does not start with `nixpkgs-patch` (e.g.
    `bcachefs-nixpkgs-patch-429126`) are not managed and are never touched.
    The PR number of a block is read from its patch url (input names can be

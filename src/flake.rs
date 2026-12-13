@@ -1,9 +1,14 @@
-//! Line-based parsing and editing of `flake.nix`.
+//! Parsing and editing `flake.nix` with rnix.
 //!
-//! Everything here is pure: functions take the file's lines and return new
-//! lines or facts about them. Input blocks are found by their header line
-//! (`nixpkgs-patch-... = {` or `nixpkgs-patch-....url = ...`) and their end by
-//! brace counting.
+//! The flake is parsed into a lossless syntax tree; edits are splices at the
+//! byte ranges of its nodes, so everything outside an edit (formatting,
+//! comments) is kept as written. Inputs can be written as an
+//! `inputs = { ... };` block or as top-level `inputs.<name>... = ...;`
+//! entries, and one input can be spread over several entries
+//! (`x.url = ...; x.flake = false;`).
+
+use rnix::ast::{self, AstNode, HasEntry, InterpolPart};
+use std::ops::Range;
 
 /// The prefix of managed patch input names. Inputs whose name does not start
 /// with this (e.g. `bcachefs-nixpkgs-patch-429126`) are not managed.
@@ -15,96 +20,11 @@ pub fn patch_url(pr: u64) -> String {
     format!("https://github.com/NixOS/nixpkgs/pull/{pr}.patch")
 }
 
-/// The leading whitespace of a line, used to keep indentation consistent.
+/// The PR number of a nixpkgs PR patch url (`.../pull/12345.patch`).
 #[must_use]
-pub fn leading_whitespace(s: &str) -> &str {
-    let end = s.len() - s.trim_start_matches([' ', '\t']).len();
-    &s[..end]
-}
-
-/// The net number of opening braces on a line (`{` minus `}`).
-#[must_use]
-pub fn brace_count(s: &str) -> i64 {
-    s.chars().fold(0, |n, c| match c {
-        '{' => n + 1,
-        '}' => n - 1,
-        _ => n,
-    })
-}
-
-/// The lines of one patch input named `nixpkgs-patch-<name>` for PR `pr`.
-/// `indent` is the indentation of entries inside the `inputs` section.
-#[must_use]
-pub fn input_block(name: &str, pr: u64, indent: &str) -> Vec<String> {
-    vec![
-        format!("{indent}{PATCH_PREFIX}{name} = {{"),
-        format!("{indent}    url = \"{}\";", patch_url(pr)),
-        format!("{indent}    flake = false;"),
-        format!("{indent}}};"),
-    ]
-}
-
-/// Whether the flake references the nixpkgs-patcher repository, in any form
-/// it can be written (`github:` shorthand, https urls, multiline blocks,
-/// pinned refs/revs, renamed inputs).
-#[must_use]
-pub fn has_nixpkgs_patcher(lines: &[String]) -> bool {
-    lines
-        .iter()
-        .any(|l| l.to_lowercase().contains("gepbird/nixpkgs-patcher"))
-}
-
-/// The part of a managed input's name after `nixpkgs-patch-`, if `line`
-/// starts a managed input block (modulo indentation).
-///
-/// Attribute names cannot contain `.`, so `nixpkgs-patch-x.url = ...` names `nixpkgs-patch-x`.
-#[must_use]
-pub fn patch_name_of_line(line: &str) -> Option<&str> {
-    let rest = line
-        .trim_start_matches([' ', '\t'])
-        .strip_prefix(PATCH_PREFIX)?;
-    let end = rest
-        .find(|c: char| c.is_whitespace() || c == '=' || c == '{' || c == '.')
-        .unwrap_or(rest.len());
-    Some(&rest[..end])
-}
-
-/// The index of the line that closes the block opened at `start`.
-#[must_use]
-pub fn block_stop(lines: &[String], start: usize) -> usize {
-    let Some(first) = lines.get(start) else {
-        return start;
-    };
-    let mut depth = brace_count(first);
-    let mut i = start;
-    while depth > 0 && i + 1 < lines.len() {
-        i += 1;
-        depth += brace_count(&lines[i]);
-    }
-    i
-}
-
-/// Finds the `inputs = { ... };` section: the line indices of `inputs = {`
-/// and of its closing `};`. Nested braces are tracked.
-#[must_use]
-pub fn find_inputs_section(lines: &[String]) -> Option<(usize, usize)> {
-    let start = lines.iter().position(|l| l.contains("inputs = {"))?;
-    let mut depth = 0;
-    for (i, line) in lines.iter().enumerate().skip(start) {
-        depth += brace_count(line);
-        if depth == 0 {
-            return Some((start, i));
-        }
-    }
-    None
-}
-
-/// The PR number of a patch url on `line`
-/// (`.../pull/12345.patch` gives `12345`).
-#[must_use]
-pub fn patch_url_pr_of_line(line: &str) -> Option<u64> {
-    line.match_indices("pull/").find_map(|(i, key)| {
-        let rest = &line[i + key.len()..];
+pub fn pr_of_patch_url(url: &str) -> Option<u64> {
+    url.match_indices("pull/").find_map(|(i, key)| {
+        let rest = &url[i + key.len()..];
         let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         if digits > 0 && rest[digits..].starts_with(".patch") {
             rest[..digits].parse().ok()
@@ -114,79 +34,293 @@ pub fn patch_url_pr_of_line(line: &str) -> Option<u64> {
     })
 }
 
-/// The contents of the first quoted string after `url` on `line`.
+/// Whether the flake references the nixpkgs-patcher repository, in any form
+/// it can be written (`github:` shorthand, https urls, multiline blocks,
+/// pinned refs/revs, renamed inputs).
 #[must_use]
-pub fn url_of_line(line: &str) -> Option<&str> {
-    let after = &line[line.find("url")? + 3..];
-    let mut parts = after.splitn(3, '"');
-    parts.next()?;
-    let url = parts.next()?;
-    parts.next()?;
-    Some(url)
+pub fn has_nixpkgs_patcher(src: &str) -> bool {
+    src.to_lowercase().contains("gepbird/nixpkgs-patcher")
 }
 
-/// A managed `nixpkgs-patch-*` input: its full name, the PR it patches (if
-/// known), its url (if any) and the inclusive line range of its block.
+/// Whether `c` can appear in an unquoted Nix identifier.
+#[must_use]
+pub const fn is_ident_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '\'')
+}
+
+/// Whether `word` is used as an identifier anywhere in `src` (an attribute
+/// name or a variable), ignoring strings and comments.
+#[must_use]
+pub fn mentions_ident(src: &str, word: &str) -> bool {
+    rnix::tokenize(src).any(|(kind, text)| kind == rnix::SyntaxKind::TOKEN_IDENT && text == word)
+}
+
+/// A managed `nixpkgs-patch-*` input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedInput {
     pub name: String,
+    /// The PR it patches: from its patch url, else the leading digits of its
+    /// name after the prefix.
     pub pr: Option<u64>,
+    /// Its url, if written as a plain string.
     pub url: Option<String>,
-    pub start: usize,
-    pub stop: usize,
+    /// Byte ranges of the entries that define it, in source order.
+    pub entries: Vec<Range<usize>>,
+    /// Byte ranges of its name in each entry's attribute path.
+    pub name_ranges: Vec<Range<usize>>,
+    /// Written as top-level `inputs.<name>...` rather than inside `inputs = { }`.
+    pub flat: bool,
 }
 
-/// All managed inputs in `lines`, in order of appearance. The PR of an input
-/// is read from its patch url (names can be arbitrary), falling back to the
-/// leading digits of its name.
-pub fn find_managed_inputs(lines: &[String]) -> Vec<ManagedInput> {
-    let mut inputs = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let Some(name_part) = patch_name_of_line(&lines[i]) else {
-            i += 1;
-            continue;
-        };
-        let stop = block_stop(lines, i);
-        let block = &lines[i..=stop];
-        let pr = block
-            .iter()
-            .find_map(|l| patch_url_pr_of_line(l))
-            .or_else(|| {
-                let digits: String = name_part.chars().take_while(char::is_ascii_digit).collect();
-                digits.parse().ok()
-            });
-        inputs.push(ManagedInput {
-            name: format!("{PATCH_PREFIX}{name_part}"),
-            pr,
-            url: block.iter().find_map(|l| url_of_line(l)).map(str::to_owned),
-            start: i,
-            stop,
-        });
-        i = stop + 1;
+/// Where `add` puts a new input when no order is asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AppendPoint {
+    /// Before the closing brace of the `inputs = { ... }` block at this
+    /// offset, with entries indented by `indent`.
+    Block { close: usize, indent: String },
+    /// After the top-level `inputs.<name>...` entry ending at this offset.
+    Flat { after: usize },
+}
+
+/// The flake's managed inputs and where new ones go.
+#[derive(Debug, Clone)]
+pub struct Flake {
+    pub inputs: Vec<ManagedInput>,
+    append: Option<AppendPoint>,
+}
+
+fn range(node: &impl AstNode) -> Range<usize> {
+    let r = node.syntax().text_range();
+    usize::from(r.start())..usize::from(r.end())
+}
+
+/// The value of a string without interpolations.
+fn static_str(s: &ast::Str) -> Option<String> {
+    match s.normalized_parts().as_slice() {
+        [] => Some(String::new()),
+        [InterpolPart::Literal(t)] => Some(t.clone()),
+        _ => None,
     }
-    inputs
 }
 
-/// Whether PR `pr`'s patch url appears in a managed input block. Unmanaged
-/// inputs with the same url do not count.
-#[must_use]
-pub fn patch_url_in_managed_blocks(pr: u64, lines: &[String]) -> bool {
-    let url = patch_url(pr);
-    find_managed_inputs(lines)
-        .iter()
-        .any(|inp| lines[inp.start..=inp.stop].iter().any(|l| l.contains(&url)))
+/// The name of a static attribute (`foo` or `"foo"`).
+fn attr_name(a: &ast::Attr) -> Option<String> {
+    match a {
+        ast::Attr::Ident(i) => i.ident_token().map(|t| t.text().to_owned()),
+        ast::Attr::Str(s) => static_str(s),
+        ast::Attr::Dynamic(_) => None,
+    }
 }
 
-/// Removes the given inputs' line ranges from `lines`.
+/// The static `url = "..."` of an input given as an attribute set.
+fn url_in_set(set: &ast::AttrSet) -> Option<String> {
+    set.attrpath_values().find_map(|e| {
+        let attrs: Vec<_> = e.attrpath()?.attrs().collect();
+        match (attrs.as_slice(), e.value()?) {
+            ([a], ast::Expr::Str(s)) if attr_name(a).as_deref() == Some("url") => static_str(&s),
+            _ => None,
+        }
+    })
+}
+
+/// The indentation of the line containing `pos`.
+fn line_indent(src: &str, pos: usize) -> &str {
+    let start = line_start(src, pos);
+    let line = &src[start..];
+    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+}
+
+fn line_start(src: &str, pos: usize) -> usize {
+    src[..pos].rfind('\n').map_or(0, |i| i + 1)
+}
+
+fn line_end(src: &str, pos: usize) -> usize {
+    src[pos..].find('\n').map_or(src.len(), |i| pos + i)
+}
+
+impl Flake {
+    /// Parses `src`.
+    ///
+    /// # Errors
+    ///
+    /// When `src` is not valid Nix or not an attribute set.
+    pub fn parse(src: &str) -> Result<Self, String> {
+        let root = rnix::Root::parse(src)
+            .ok()
+            .map_err(|e| format!("could not parse: {e}"))?;
+        let Some(ast::Expr::AttrSet(top)) = root.expr() else {
+            return Err("not an attribute set".into());
+        };
+        let mut flake = Self {
+            inputs: Vec::new(),
+            append: None,
+        };
+        for entry in top.attrpath_values() {
+            let Some(attrpath) = entry.attrpath() else {
+                continue;
+            };
+            let attrs: Vec<_> = attrpath.attrs().collect();
+            if attrs.first().and_then(attr_name).as_deref() != Some("inputs") {
+                continue;
+            }
+            match (attrs.len(), entry.value()) {
+                (1, Some(ast::Expr::AttrSet(set))) => {
+                    if let Some(close) = set.r_curly_token() {
+                        let close = usize::from(close.text_range().start());
+                        let indent = set.attrpath_values().next().map_or_else(
+                            || format!("{}  ", line_indent(src, close)),
+                            |first| line_indent(src, range(&first).start).to_owned(),
+                        );
+                        flake.append = Some(AppendPoint::Block { close, indent });
+                    }
+                    for inner in set.attrpath_values() {
+                        let Some(path) = inner.attrpath() else {
+                            continue;
+                        };
+                        let inner_attrs: Vec<_> = path.attrs().collect();
+                        flake.add_entry(&inner, &inner_attrs, false);
+                    }
+                }
+                (n, _) if n >= 2 => {
+                    flake.append = Some(AppendPoint::Flat {
+                        after: range(&entry).end,
+                    });
+                    flake.add_entry(&entry, &attrs[1..], true);
+                }
+                _ => {}
+            }
+        }
+        Ok(flake)
+    }
+
+    /// Records an entry whose attribute path (after `inputs`) is `attrs`.
+    fn add_entry(&mut self, entry: &ast::AttrpathValue, attrs: &[ast::Attr], flat: bool) {
+        let Some(name_attr) = attrs.first() else {
+            return;
+        };
+        let Some(name) = attr_name(name_attr).filter(|n| n.starts_with(PATCH_PREFIX)) else {
+            return;
+        };
+        let rest: Vec<_> = attrs[1..].iter().map(attr_name).collect();
+        let url = match (rest.as_slice(), entry.value()) {
+            ([], Some(ast::Expr::AttrSet(set))) => url_in_set(&set),
+            ([Some(u)], Some(ast::Expr::Str(s))) if u == "url" => static_str(&s),
+            _ => None,
+        };
+        let i = self
+            .inputs
+            .iter()
+            .position(|i| i.name == name)
+            .unwrap_or_else(|| {
+                self.inputs.push(ManagedInput {
+                    name: name.clone(),
+                    pr: None,
+                    url: None,
+                    entries: vec![],
+                    name_ranges: vec![],
+                    flat,
+                });
+                self.inputs.len() - 1
+            });
+        let input = &mut self.inputs[i];
+        input.entries.push(range(entry));
+        input.name_ranges.push(range(name_attr));
+        if input.url.is_none() {
+            input.url = url;
+        }
+        input.pr = input.url.as_deref().and_then(pr_of_patch_url).or_else(|| {
+            let digits: String = input.name[PATCH_PREFIX.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse().ok()
+        });
+    }
+
+    /// Whether PR `pr`'s patch url is the url of a managed input. Unmanaged
+    /// inputs with the same url do not count.
+    #[must_use]
+    pub fn has_pr_patch(&self, pr: u64) -> bool {
+        self.inputs
+            .iter()
+            .any(|i| i.url.as_deref().and_then(pr_of_patch_url) == Some(pr))
+    }
+}
+
+/// The managed inputs of `src`, in source order.
+///
+/// # Errors
+///
+/// When `src` cannot be parsed.
+pub fn find_managed_inputs(src: &str) -> Result<Vec<ManagedInput>, String> {
+    Flake::parse(src).map(|f| f.inputs)
+}
+
+/// The lines of one patch input named `nixpkgs-patch-<name>` for PR `pr`,
+/// at indentation `indent`, as a top-level `inputs.` entry if `flat`.
 #[must_use]
-pub fn remove_blocks(lines: &[String], remove: &[ManagedInput]) -> Vec<String> {
-    lines
+pub fn input_block(name: &str, pr: u64, indent: &str, flat: bool) -> String {
+    let prefix = if flat { "inputs." } else { "" };
+    format!(
+        "{indent}{prefix}{PATCH_PREFIX}{name} = {{\n\
+         {indent}    url = \"{url}\";\n\
+         {indent}    flake = false;\n\
+         {indent}}};\n",
+        url = patch_url(pr)
+    )
+}
+
+/// Inserts `block` (whole lines) before the line holding `pos`, or right at
+/// `pos` on a new line if something precedes it on its line.
+fn insert_before(src: &str, pos: usize, block: &str) -> (usize, String) {
+    let ls = line_start(src, pos);
+    if src[ls..pos].trim().is_empty() {
+        (ls, block.to_owned())
+    } else {
+        (pos, format!("\n{block}{}", line_indent(src, pos)))
+    }
+}
+
+/// Inserts `block` (whole lines) after the line holding `pos`.
+fn insert_after(src: &str, pos: usize, block: &str) -> (usize, String) {
+    let le = line_end(src, pos);
+    if le == src.len() {
+        (le, format!("\n{}", block.trim_end_matches('\n')))
+    } else if src[pos..le].trim().is_empty() {
+        (le + 1, block.to_owned())
+    } else {
+        (pos, format!("\n{}", block.trim_end_matches('\n')))
+    }
+}
+
+/// Applies non-overlapping replacements to `src`.
+fn splice(src: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
+    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
+    let mut out = src.to_owned();
+    for (r, text) in edits {
+        out.replace_range(r, &text);
+    }
+    out
+}
+
+/// Removes the given inputs (all their entries) from `src`. Entries on
+/// lines of their own take their whole lines with them.
+#[must_use]
+pub fn remove_inputs(src: &str, remove: &[ManagedInput]) -> String {
+    let edits = remove
         .iter()
-        .enumerate()
-        .filter(|(i, _)| !remove.iter().any(|b| b.start <= *i && *i <= b.stop))
-        .map(|(_, l)| l.clone())
-        .collect()
+        .flat_map(|i| &i.entries)
+        .map(|r| {
+            let ls = line_start(src, r.start);
+            let le = line_end(src, r.end);
+            if src[ls..r.start].trim().is_empty() && src[r.end..le].trim().is_empty() {
+                (ls..(le + 1).min(src.len()), String::new())
+            } else {
+                (r.clone(), String::new())
+            }
+        })
+        .collect();
+    splice(src, edits)
 }
 
 /// The inputs in the order nixpkgs-patcher applies them: by name, as Nix
@@ -199,6 +333,7 @@ pub fn in_application_order(mut inputs: Vec<ManagedInput>) -> Vec<ManagedInput> 
 
 /// One line per input for `list`: name, `#PR` (or `-`), url (or `-`), in
 /// aligned columns.
+#[must_use]
 pub fn format_list(inputs: &[ManagedInput]) -> Vec<String> {
     let prs: Vec<String> = inputs
         .iter()
@@ -224,33 +359,37 @@ pub fn format_list(inputs: &[ManagedInput]) -> Vec<String> {
 pub enum AddResult {
     /// The PR's patch url is already in a managed input.
     Present(String),
-    /// The new lines; `renamed` is the `--pre` target's `(old, new)` name if
-    /// it had to be renamed.
+    /// The new flake text; `renamed` is the `--pre` target's `(old, new)`
+    /// name if it had to be renamed.
     Added {
-        lines: Vec<String>,
+        text: String,
         name: String,
         renamed: Option<(String, String)>,
     },
 }
 
-/// Adds the input `nixpkgs-patch-<name>` for PR `pr` at the end of the
-/// `inputs` section, unless the PR's url is already in a managed input.
+/// Adds the input `nixpkgs-patch-<name>` for PR `pr` after the existing
+/// inputs, unless the PR's url is already in a managed input.
 ///
 /// # Errors
 ///
-/// When there is no `inputs = {` section.
-pub fn apply_patch(name: &str, pr: u64, lines: &[String]) -> Result<AddResult, String> {
-    if patch_url_in_managed_blocks(pr, lines) {
+/// When `src` cannot be parsed or has no inputs to add to.
+pub fn apply_patch(name: &str, pr: u64, src: &str) -> Result<AddResult, String> {
+    let flake = Flake::parse(src)?;
+    if flake.has_pr_patch(pr) {
         return Ok(AddResult::Present(patch_url(pr)));
     }
-    let (_, stop) = find_inputs_section(lines).ok_or("no `inputs = {` section found")?;
-    // entries are indented two more spaces than the section's closing brace
-    let indent = format!("{}  ", leading_whitespace(&lines[stop]));
-    let mut new = lines[..stop].to_vec();
-    new.extend(input_block(name, pr, &indent));
-    new.extend_from_slice(&lines[stop..]);
+    let (at, text) = match flake.append.ok_or("no inputs found")? {
+        AppendPoint::Block { close, indent } => {
+            insert_before(src, close, &input_block(name, pr, &indent, false))
+        }
+        AppendPoint::Flat { after } => {
+            let indent = line_indent(src, after).to_owned();
+            insert_after(src, after, &input_block(name, pr, &indent, true))
+        }
+    };
     Ok(AddResult::Added {
-        lines: new,
+        text: splice(src, vec![(at..at, text)]),
         name: format!("{PATCH_PREFIX}{name}"),
         renamed: None,
     })
@@ -326,27 +465,30 @@ pub fn resolve_order<'a>(
 ///
 /// 1. `nixpkgs-patch-<name>`;
 /// 2. `<post>-1-<name>` (sorts right after the `--post` target);
-/// 3. `<pre>-0-<name>`, renaming the `--pre` target to `<pre>-1`.
+/// 3. `<pre>-0-<name>`, renaming the `--pre` target to `<pre>-1` (in every
+///    entry that defines it).
 ///
-/// The block goes directly above the `--pre` target, or else directly below
-/// the `--post` target.
+/// The input goes directly above the `--pre` target, or else directly below
+/// the `--post` target, written in the same style (block or `inputs.`).
 ///
 /// # Errors
 ///
-/// When a target is unknown or ambiguous, the `--post` target is not
-/// applied before the `--pre` one, neither is given, or no name is free.
+/// When `src` cannot be parsed, a target is unknown or ambiguous, the
+/// `--post` target is not applied before the `--pre` one, neither is given,
+/// or no name is free.
 pub fn apply_patch_ordered(
     name: &str,
     pr: u64,
     post: Option<&str>,
     pre: Option<&str>,
-    lines: &[String],
+    src: &str,
 ) -> Result<AddResult, String> {
-    if patch_url_in_managed_blocks(pr, lines) {
+    let flake = Flake::parse(src)?;
+    if flake.has_pr_patch(pr) {
         return Ok(AddResult::Present(patch_url(pr)));
     }
-    let inputs = find_managed_inputs(lines);
-    let (a, b) = resolve_order(&inputs, post, pre)?;
+    let inputs = &flake.inputs;
+    let (a, b) = resolve_order(inputs, post, pre)?;
     if a.is_none() && b.is_none() {
         return Err("no --pre or --post target".into());
     }
@@ -378,52 +520,29 @@ pub fn apply_patch_ordered(
         return Err(format!("an input named {n} already exists"));
     }
     let suffix = &new_name[PATCH_PREFIX.len()..];
-    let mut new = Vec::with_capacity(lines.len() + 4);
+    let mut edits = Vec::new();
     match (b, a) {
         (Some(t), _) => {
-            let header = &lines[t.start];
-            let indent = leading_whitespace(header);
-            new.extend_from_slice(&lines[..t.start]);
-            new.extend(input_block(suffix, pr, indent));
-            match &renamed {
-                None => new.push(header.clone()),
-                Some((old, renamed)) => {
-                    new.push(format!(
-                        "{indent}{renamed}{}",
-                        &header[indent.len() + old.len()..]
-                    ));
-                }
+            let first = t.entries[0].start;
+            let block = input_block(suffix, pr, line_indent(src, first), t.flat);
+            let (at, text) = insert_before(src, first, &block);
+            edits.push((at..at, text));
+            if let Some((_, new)) = &renamed {
+                edits.extend(t.name_ranges.iter().map(|r| (r.clone(), new.clone())));
             }
-            new.extend_from_slice(&lines[t.start + 1..]);
         }
         (None, Some(t)) => {
-            let indent = leading_whitespace(&lines[t.start]);
-            new.extend_from_slice(&lines[..=t.stop]);
-            new.extend(input_block(suffix, pr, indent));
-            new.extend_from_slice(&lines[t.stop + 1..]);
+            let last = t.entries[t.entries.len() - 1].end;
+            let block = input_block(suffix, pr, line_indent(src, t.entries[0].start), t.flat);
+            let (at, text) = insert_after(src, last, &block);
+            edits.push((at..at, text));
         }
         (None, None) => unreachable!("checked above"),
     }
     Ok(AddResult::Added {
-        lines: new,
+        text: splice(src, edits),
         name: new_name,
         renamed,
-    })
-}
-
-/// Whether `c` can appear in an unquoted Nix identifier.
-#[must_use]
-pub const fn is_ident_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '\'')
-}
-
-/// Whether `word` occurs in `s` as a whole identifier.
-#[must_use]
-pub fn contains_ident(s: &str, word: &str) -> bool {
-    s.match_indices(word).any(|(i, w)| {
-        let before = s[..i].chars().next_back().is_some_and(is_ident_char);
-        let after = s[i + w.len()..].chars().next().is_some_and(is_ident_char);
-        !before && !after
     })
 }
 
@@ -431,163 +550,182 @@ pub fn contains_ident(s: &str, word: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn lines(s: &[&str]) -> Vec<String> {
-        s.iter().map(std::string::ToString::to_string).collect()
-    }
+    const DUMMY: &str = r#"{
+  description = "Test flake";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    flake-utils.url = "github:numtide/flake-utils";
+  };
+  outputs = { ... }: { };
+}
+"#;
 
-    fn dummy_flake() -> Vec<String> {
-        lines(&[
-            "{",
-            "  description = \"Test flake\";",
-            "  inputs = {",
-            "    nixpkgs.url = \"github:NixOS/nixpkgs/nixos-unstable\";",
-            "    flake-utils.url = \"github:numtide/flake-utils\";",
-            "  };",
-            "  outputs = { ... }: { };",
-            "}",
-        ])
-    }
-
-    fn with_patch() -> Vec<String> {
-        lines(&[
-            "{",
-            "  inputs = {",
-            "    nixpkgs.url = \"github:NixOS/nixpkgs\";",
-            "    nixpkgs-patch-12345 = {",
-            "        url = \"https://github.com/NixOS/nixpkgs/pull/12345.patch\";",
-            "        flake = false;",
-            "    };",
-            "  };",
-            "}",
-        ])
-    }
+    const WITH_PATCH: &str = r#"{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs";
+    nixpkgs-patch-12345 = {
+        url = "https://github.com/NixOS/nixpkgs/pull/12345.patch";
+        flake = false;
+    };
+  };
+}
+"#;
 
     /// Managed inputs in several forms plus an unmanaged one.
-    fn list_lines() -> Vec<String> {
-        lines(&[
-            "{",
-            "  inputs = {",
-            "    nixpkgs-patch-20000 = {",
-            "        url = \"https://github.com/NixOS/nixpkgs/pull/20000.patch\";",
-            "        flake = false;",
-            "    };",
-            "    bcachefs-nixpkgs-patch-429126.url = \"https://github.com/NixOS/nixpkgs/pull/429126.patch\";",
-            "    nixpkgs-patch-12345 = {",
-            "        url = \"https://github.com/NixOS/nixpkgs/pull/12345.patch\";",
-            "        flake = false;",
-            "    };",
-            "    nixpkgs-patch-fix-foo.url = \"https://github.com/NixOS/nixpkgs/commit/abc.diff\";",
-            "  };",
-            "}",
-        ])
-    }
+    const LIST: &str = r#"{
+  inputs = {
+    nixpkgs-patch-20000 = {
+        url = "https://github.com/NixOS/nixpkgs/pull/20000.patch";
+        flake = false;
+    };
+    bcachefs-nixpkgs-patch-429126.url = "https://github.com/NixOS/nixpkgs/pull/429126.patch";
+    nixpkgs-patch-12345 = {
+        url = "https://github.com/NixOS/nixpkgs/pull/12345.patch";
+        flake = false;
+    };
+    nixpkgs-patch-fix-foo.url = "https://github.com/NixOS/nixpkgs/commit/abc.diff";
+  };
+}
+"#;
 
-    fn added(r: Result<AddResult, String>) -> (Vec<String>, String, Option<(String, String)>) {
+    /// Top-level `inputs.<name>` entries, comments with braces, an input
+    /// spread over two entries and a quoted name.
+    const FLAT: &str = r#"{
+  # inputs { are } written flat here
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs";
+  inputs.nixpkgs-patch-20000.url = "https://github.com/NixOS/nixpkgs/pull/20000.patch";
+  inputs.nixpkgs-patch-20000.flake = false;
+  inputs."nixpkgs-patch-12345" = {
+    url = "https://github.com/NixOS/nixpkgs/pull/12345.patch"; # }
+    flake = false;
+  };
+  outputs = { nixpkgs-patch-12345, ... }: { };
+}
+"#;
+
+    fn added(r: Result<AddResult, String>) -> (String, String, Option<(String, String)>) {
         match r {
             Ok(AddResult::Added {
-                lines,
+                text,
                 name,
                 renamed,
-            }) => (lines, name, renamed),
+            }) => (text, name, renamed),
             other => panic!("expected an added input, got {other:?}"),
         }
     }
 
-    fn names_in_order(ls: &[String]) -> Vec<String> {
-        in_application_order(find_managed_inputs(ls))
+    fn names_in_order(src: &str) -> Vec<String> {
+        in_application_order(find_managed_inputs(src).unwrap())
             .into_iter()
             .map(|i| i.name)
             .collect()
     }
 
-    fn pos(ls: &[String], line: &str) -> usize {
-        ls.iter()
-            .position(|l| l == line)
-            .unwrap_or_else(|| panic!("no line {line:?}"))
+    fn pos(src: &str, needle: &str) -> usize {
+        src.find(needle)
+            .unwrap_or_else(|| panic!("no {needle:?} in\n{src}"))
     }
 
     #[test]
-    fn add_inserts_block_at_end_of_inputs() {
-        let (ls, name, renamed) = added(apply_patch("12345", 12345, &dummy_flake()));
+    fn add_appends_block_at_end_of_inputs() {
+        let (text, name, renamed) = added(apply_patch("12345", 12345, DUMMY));
         assert_eq!(name, "nixpkgs-patch-12345");
         assert_eq!(renamed, None);
-        let i = pos(&ls, "    nixpkgs-patch-12345 = {");
+        assert!(text.contains(
+            "    flake-utils.url = \"github:numtide/flake-utils\";\n    nixpkgs-patch-12345 = {\n        url = \"https://github.com/NixOS/nixpkgs/pull/12345.patch\";\n        flake = false;\n    };\n  };\n"
+        ), "{text}");
         assert_eq!(
-            ls[i..i + 5],
-            lines(&[
-                "    nixpkgs-patch-12345 = {",
-                "        url = \"https://github.com/NixOS/nixpkgs/pull/12345.patch\";",
-                "        flake = false;",
-                "    };",
-                "  };",
-            ])
+            text.replace(&input_block("12345", 12345, "    ", false), ""),
+            DUMMY
         );
-        assert_eq!(i, 5, "after the existing inputs");
     }
 
     #[test]
     fn add_custom_name_keeps_pr_url() {
-        let (ls, name, _) = added(apply_patch("bump-libfoo", 12345, &dummy_flake()));
+        let (text, name, _) = added(apply_patch("bump-libfoo", 12345, DUMMY));
         assert_eq!(name, "nixpkgs-patch-bump-libfoo");
-        assert!(ls.contains(&"    nixpkgs-patch-bump-libfoo = {".into()));
-        assert!(ls.contains(
-            &"        url = \"https://github.com/NixOS/nixpkgs/pull/12345.patch\";".into()
-        ));
+        assert!(text.contains("    nixpkgs-patch-bump-libfoo = {\n"));
+        assert!(text.contains("pull/12345.patch"));
     }
 
     #[test]
     fn add_present_by_url() {
         assert_eq!(
-            apply_patch("12345", 12345, &with_patch()),
+            apply_patch("12345", 12345, WITH_PATCH),
             Ok(AddResult::Present(patch_url(12345)))
         );
-        // also under a custom name
-        let mut ls = with_patch();
-        ls[3] = "    nixpkgs-patch-mine = {".into();
+        let renamed = WITH_PATCH.replace("nixpkgs-patch-12345 =", "nixpkgs-patch-mine =");
         assert!(matches!(
-            apply_patch("12345", 12345, &ls),
+            apply_patch("12345", 12345, &renamed),
+            Ok(AddResult::Present(_))
+        ));
+        assert!(matches!(
+            apply_patch("12345", 12345, FLAT),
             Ok(AddResult::Present(_))
         ));
     }
 
     #[test]
     fn add_ignores_unmanaged_inputs_with_same_url() {
-        let ls = lines(&[
-            "{",
-            "  inputs = {",
-            "    my-patch.url = \"https://github.com/NixOS/nixpkgs/pull/4242.patch\";",
-            "    bcachefs-nixpkgs-patch-429126 = {",
-            "        url = \"https://github.com/NixOS/nixpkgs/pull/429126.patch\";",
-            "    };",
-            "  };",
-            "}",
-        ]);
-        let (out, _, _) = added(apply_patch("4242", 4242, &ls));
-        assert!(out.contains(&"    nixpkgs-patch-4242 = {".into()));
-        let (out, _, _) = added(apply_patch("429126", 429_126, &ls));
-        assert!(out.contains(&"    nixpkgs-patch-429126 = {".into()));
+        let (text, _, _) = added(apply_patch("429126", 429_126, LIST));
+        assert!(text.contains("    nixpkgs-patch-429126 = {\n"));
     }
 
     #[test]
-    fn add_without_inputs_section_errors() {
-        assert!(apply_patch("1", 1, &lines(&["{", "  outputs = _: { };", "}"])).is_err());
+    fn add_to_flat_inputs() {
+        let (text, _, _) = added(apply_patch("30000", 30000, FLAT));
+        assert!(text.contains(
+            "    flake = false;\n  };\n  inputs.nixpkgs-patch-30000 = {\n      url = \"https://github.com/NixOS/nixpkgs/pull/30000.patch\";\n      flake = false;\n  };\n  outputs"
+        ), "{text}");
+        assert!(
+            text.contains("# inputs { are } written flat here"),
+            "comments kept"
+        );
+    }
+
+    #[test]
+    fn add_to_empty_and_one_line_blocks() {
+        let (text, _, _) = added(apply_patch("1", 1, "{\n  inputs = {\n  };\n}\n"));
+        assert_eq!(
+            text,
+            format!(
+                "{{\n  inputs = {{\n{}  }};\n}}\n",
+                input_block("1", 1, "    ", false)
+            )
+        );
+        let (text, _, _) = added(apply_patch("1", 1, "{ inputs = { a.url = \"x\"; }; }"));
+        assert!(Flake::parse(&text).is_ok(), "{text}");
+        assert_eq!(names_in_order(&text), ["nixpkgs-patch-1"]);
+    }
+
+    #[test]
+    fn add_errors() {
+        assert!(
+            apply_patch("1", 1, "{ outputs = _: { }; }").is_err(),
+            "no inputs"
+        );
+        assert!(
+            apply_patch("1", 1, "{ inputs = { ").is_err(),
+            "syntax error"
+        );
+        assert!(apply_patch("1", 1, "[ ]").is_err(), "not an attribute set");
     }
 
     #[test]
     fn detects_nixpkgs_patcher_in_any_form() {
         for l in [
-            "    nixpkgs-patcher.url = \"github:gepbird/nixpkgs-patcher\";",
-            "    patcher.url = \"https://github.com/gepbird/nixpkgs-patcher/archive/main.tar.gz\";",
-            "      url = \"github:GepBird/nixpkgs-patcher?ref=v1\";",
+            "nixpkgs-patcher.url = \"github:gepbird/nixpkgs-patcher\";",
+            "patcher.url = \"https://github.com/gepbird/nixpkgs-patcher/archive/main.tar.gz\";",
+            "url = \"github:GepBird/nixpkgs-patcher?ref=v1\";",
         ] {
-            assert!(has_nixpkgs_patcher(&lines(&["{", l, "}"])), "{l}");
+            assert!(has_nixpkgs_patcher(l), "{l}");
         }
-        assert!(!has_nixpkgs_patcher(&dummy_flake()));
+        assert!(!has_nixpkgs_patcher(DUMMY));
     }
 
     #[test]
     fn finds_managed_inputs_in_all_forms() {
-        let inputs = find_managed_inputs(&list_lines());
+        let inputs = find_managed_inputs(LIST).unwrap();
         let names: Vec<_> = inputs.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(
             names,
@@ -597,46 +735,59 @@ mod tests {
                 "nixpkgs-patch-fix-foo"
             ]
         );
-        assert_eq!((inputs[0].start, inputs[0].stop), (2, 5));
         assert_eq!(inputs[2].pr, None);
         assert_eq!(
             inputs[2].url.as_deref(),
             Some("https://github.com/NixOS/nixpkgs/commit/abc.diff")
         );
+        let flat = find_managed_inputs(FLAT).unwrap();
+        assert_eq!(flat.len(), 2);
+        assert_eq!(
+            (flat[0].name.as_str(), flat[0].pr),
+            ("nixpkgs-patch-20000", Some(20000))
+        );
+        assert_eq!(flat[0].entries.len(), 2, "url and flake entries");
+        assert!(flat[0].flat);
+        assert_eq!(
+            (flat[1].name.as_str(), flat[1].pr),
+            ("nixpkgs-patch-12345", Some(12345))
+        );
     }
 
     #[test]
     fn pr_comes_from_url_then_name() {
-        let ls = lines(&[
-            "    nixpkgs-patch-bump-libfoo = {",
-            "        url = \"https://github.com/NixOS/nixpkgs/pull/777.patch\";",
-            "    };",
-            "    nixpkgs-patch-single.url = \"https://github.com/NixOS/nixpkgs/pull/888.patch\";",
-            "    nixpkgs-patch-999 = {",
-            "        url = \"https://example.com/x.diff\";",
-            "    };",
-        ]);
-        let prs: Vec<_> = find_managed_inputs(&ls).iter().map(|i| i.pr).collect();
-        assert_eq!(prs, [Some(777), Some(888), Some(999)]);
+        let src = r#"{ inputs = {
+            nixpkgs-patch-bump-libfoo = { url = "https://github.com/NixOS/nixpkgs/pull/777.patch"; };
+            nixpkgs-patch-single.url = "https://github.com/NixOS/nixpkgs/pull/888.patch";
+            nixpkgs-patch-999 = { url = "https://example.com/x.diff"; };
+            nixpkgs-patch-interp = { url = "https://github.com/NixOS/nixpkgs/pull/${x}.patch"; };
+        }; }"#;
+        let inputs = find_managed_inputs(src).unwrap();
+        let prs: Vec<_> = inputs.iter().map(|i| i.pr).collect();
+        assert_eq!(prs, [Some(777), Some(888), Some(999), None]);
+        assert_eq!(inputs[3].url, None, "interpolated urls are not static");
     }
 
     #[test]
-    fn removes_blocks() {
-        let ls = list_lines();
-        let inputs = find_managed_inputs(&ls);
-        let out = remove_blocks(&ls, &inputs[..2]);
+    fn removes_inputs_and_their_lines() {
+        let inputs = find_managed_inputs(LIST).unwrap();
+        let out = remove_inputs(LIST, &inputs[..2]);
         assert_eq!(names_in_order(&out), ["nixpkgs-patch-fix-foo"]);
-        assert!(
-            out.iter()
-                .any(|l| l.contains("bcachefs-nixpkgs-patch-429126"))
-        );
-        assert_eq!(out.len(), ls.len() - 8);
-        assert_eq!(remove_blocks(&ls, &[]), ls);
+        assert!(out.contains("bcachefs-nixpkgs-patch-429126"));
+        assert_eq!(out.lines().count(), LIST.lines().count() - 8);
+        assert_eq!(remove_inputs(LIST, &[]), LIST);
+        // every entry of a spread-out input goes
+        let flat = find_managed_inputs(FLAT).unwrap();
+        let out = remove_inputs(FLAT, &flat[..1]);
+        assert!(!out.contains("nixpkgs-patch-20000"), "{out}");
+        assert!(out.contains(
+            "  inputs.nixpkgs.url = \"github:NixOS/nixpkgs\";\n  inputs.\"nixpkgs-patch-12345\""
+        ));
     }
 
     #[test]
     fn list_is_in_application_order_and_aligned() {
-        let inputs = in_application_order(find_managed_inputs(&list_lines()));
+        let inputs = in_application_order(find_managed_inputs(LIST).unwrap());
         assert_eq!(
             format_list(&inputs),
             [
@@ -649,7 +800,7 @@ mod tests {
 
     #[test]
     fn resolves_targets() {
-        let inputs = find_managed_inputs(&list_lines());
+        let inputs = find_managed_inputs(LIST).unwrap();
         let name = |t: &str| resolve_target(&inputs, t).ok().map(|i| i.name.clone());
         assert_eq!(name("12345").as_deref(), Some("nixpkgs-patch-12345"));
         assert_eq!(name("fix-foo").as_deref(), Some("nixpkgs-patch-fix-foo"));
@@ -663,22 +814,24 @@ mod tests {
 
     #[test]
     fn pre_nests_under_target_and_renames_it() {
-        let (ls, name, renamed) = added(apply_patch_ordered(
+        let (text, name, renamed) = added(apply_patch_ordered(
             "99999",
             99999,
             None,
             Some("12345"),
-            &list_lines(),
+            LIST,
         ));
         assert_eq!(name, "nixpkgs-patch-12345-0-99999");
         assert_eq!(
             renamed,
             Some(("nixpkgs-patch-12345".into(), "nixpkgs-patch-12345-1".into()))
         );
-        let i = pos(&ls, "    nixpkgs-patch-12345-0-99999 = {");
-        assert_eq!(pos(&ls, "    nixpkgs-patch-12345-1 = {"), i + 4);
+        assert!(
+            pos(&text, "    nixpkgs-patch-12345-0-99999 = {")
+                < pos(&text, "    nixpkgs-patch-12345-1 = {")
+        );
         assert_eq!(
-            names_in_order(&ls),
+            names_in_order(&text),
             [
                 "nixpkgs-patch-12345-0-99999",
                 "nixpkgs-patch-12345-1",
@@ -687,16 +840,16 @@ mod tests {
             ]
         );
         // a second --pre on the same PR still lands right before it
-        let (ls2, name2, _) = added(apply_patch_ordered(
+        let (text2, name2, _) = added(apply_patch_ordered(
             "88888",
             88888,
             None,
             Some("12345"),
-            &ls,
+            &text,
         ));
         assert_eq!(name2, "nixpkgs-patch-12345-1-0-88888");
         assert_eq!(
-            names_in_order(&ls2)[..3],
+            names_in_order(&text2)[..3],
             [
                 "nixpkgs-patch-12345-0-99999",
                 "nixpkgs-patch-12345-1-0-88888",
@@ -706,52 +859,73 @@ mod tests {
     }
 
     #[test]
-    fn pre_keeps_plain_name_when_it_sorts_first() {
-        let (ls, name, renamed) = added(apply_patch_ordered(
-            "100",
-            100,
+    fn pre_renames_every_entry_and_keeps_style() {
+        let (text, name, _) = added(apply_patch_ordered(
+            "99999",
+            99999,
             None,
             Some("20000"),
-            &list_lines(),
+            FLAT,
         ));
+        assert_eq!(name, "nixpkgs-patch-20000-0-99999");
+        assert!(text.contains(
+            "  inputs.nixpkgs-patch-20000-0-99999 = {\n      url = \"https://github.com/NixOS/nixpkgs/pull/99999.patch\";\n      flake = false;\n  };\n  inputs.nixpkgs-patch-20000-1.url"
+        ), "{text}");
+        assert!(text.contains("  inputs.nixpkgs-patch-20000-1.flake = false;"));
+        assert!(!mentions_ident(&text, "nixpkgs-patch-20000"));
+        // quoted names are renamed too
+        let (text, _, _) = added(apply_patch_ordered(
+            "99999",
+            99999,
+            None,
+            Some("12345"),
+            FLAT,
+        ));
+        assert!(
+            text.contains("  inputs.nixpkgs-patch-12345-1 = {"),
+            "{text}"
+        );
+        assert!(
+            mentions_ident(&text, "nixpkgs-patch-12345"),
+            "outputs still uses it"
+        );
+    }
+
+    #[test]
+    fn pre_keeps_plain_name_when_it_sorts_first() {
+        let (text, name, renamed) =
+            added(apply_patch_ordered("100", 100, None, Some("20000"), LIST));
         assert_eq!((name.as_str(), renamed), ("nixpkgs-patch-100", None));
-        assert_eq!(
-            pos(&ls, "    nixpkgs-patch-20000 = {"),
-            pos(&ls, "    nixpkgs-patch-100 = {") + 4
+        assert!(
+            pos(&text, "    nixpkgs-patch-100 = {") < pos(&text, "    nixpkgs-patch-20000 = {")
         );
     }
 
     #[test]
     fn post_keeps_plain_name_and_goes_below_target() {
-        let (ls, name, renamed) = added(apply_patch_ordered(
+        let (text, name, renamed) = added(apply_patch_ordered(
             "99999",
             99999,
             Some("12345"),
             None,
-            &list_lines(),
+            LIST,
         ));
         assert_eq!((name.as_str(), renamed), ("nixpkgs-patch-99999", None));
-        assert_eq!(
-            pos(&ls, "    nixpkgs-patch-99999 = {"),
-            pos(&ls, "    nixpkgs-patch-12345 = {") + 4
-        );
+        assert!(text.contains(
+            "        flake = false;\n    };\n    nixpkgs-patch-99999 = {\n        url = \"https://github.com/NixOS/nixpkgs/pull/99999.patch\";\n        flake = false;\n    };\n    nixpkgs-patch-fix-foo"
+        ), "{text}");
     }
 
     #[test]
     fn post_nests_after_target() {
-        let (ls, name, renamed) = added(apply_patch_ordered(
-            "100",
-            100,
-            Some("20000"),
-            None,
-            &list_lines(),
-        ));
+        let (text, name, renamed) =
+            added(apply_patch_ordered("100", 100, Some("20000"), None, LIST));
         assert_eq!(
             (name.as_str(), renamed),
             ("nixpkgs-patch-20000-1-100", None)
         );
         assert_eq!(
-            names_in_order(&ls),
+            names_in_order(&text),
             [
                 "nixpkgs-patch-12345",
                 "nixpkgs-patch-20000",
@@ -759,48 +933,51 @@ mod tests {
                 "nixpkgs-patch-fix-foo"
             ]
         );
+        // after the last entry of a spread-out input
+        let (text, _, _) = added(apply_patch_ordered("1", 1, Some("20000"), None, FLAT));
+        assert!(
+            text.contains(
+                "  inputs.nixpkgs-patch-20000.flake = false;\n  inputs.nixpkgs-patch-20000-1-1 = {"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
     fn post_and_pre_go_between() {
-        let ls = list_lines();
         let (_, n1, r1) = added(apply_patch_ordered(
             "15000",
             15000,
             Some("12345"),
             Some("20000"),
-            &ls,
+            LIST,
         ));
         assert_eq!((n1.as_str(), r1), ("nixpkgs-patch-15000", None));
-        let (ls2, n2, r2) = added(apply_patch_ordered(
+        let (text2, n2, r2) = added(apply_patch_ordered(
             "99999",
             99999,
             Some("12345"),
             Some("20000"),
-            &ls,
+            LIST,
         ));
         assert_eq!((n2.as_str(), r2), ("nixpkgs-patch-12345-1-99999", None));
-        assert_eq!(
-            pos(&ls2, "    nixpkgs-patch-20000 = {"),
-            pos(&ls2, "    nixpkgs-patch-12345-1-99999 = {") + 4
+        assert!(
+            pos(&text2, "nixpkgs-patch-12345-1-99999 = {") < pos(&text2, "nixpkgs-patch-20000 = {")
         );
         // the pre target's name starts with the post target's: rename it
-        let nested = lines(&[
-            "  inputs = {",
-            "    nixpkgs-patch-5 = {",
-            "        url = \"https://github.com/NixOS/nixpkgs/pull/5.patch\";",
-            "    };",
-            "    nixpkgs-patch-5-1 = {",
-            "        url = \"https://github.com/NixOS/nixpkgs/pull/6.patch\";",
-            "    };",
-            "  };",
-        ]);
-        let (ls3, n3, r3) = added(apply_patch_ordered(
+        let nested = r#"{
+  inputs = {
+    nixpkgs-patch-5 = { url = "https://github.com/NixOS/nixpkgs/pull/5.patch"; };
+    nixpkgs-patch-5-1 = { url = "https://github.com/NixOS/nixpkgs/pull/6.patch"; };
+  };
+}
+"#;
+        let (text3, n3, r3) = added(apply_patch_ordered(
             "77777",
             77777,
             Some("5"),
             Some("6"),
-            &nested,
+            nested,
         ));
         assert_eq!(n3, "nixpkgs-patch-5-1-0-77777");
         assert_eq!(
@@ -808,7 +985,7 @@ mod tests {
             Some(("nixpkgs-patch-5-1".into(), "nixpkgs-patch-5-1-1".into()))
         );
         assert_eq!(
-            names_in_order(&ls3),
+            names_in_order(&text3),
             [
                 "nixpkgs-patch-5",
                 "nixpkgs-patch-5-1-0-77777",
@@ -819,22 +996,24 @@ mod tests {
 
     #[test]
     fn ordered_errors() {
-        let ls = list_lines();
-        assert!(apply_patch_ordered("1", 1, None, Some("424242"), &ls).is_err());
-        assert!(apply_patch_ordered("1", 1, Some("20000"), Some("12345"), &ls).is_err());
+        assert!(apply_patch_ordered("1", 1, None, Some("424242"), LIST).is_err());
+        assert!(apply_patch_ordered("1", 1, Some("20000"), Some("12345"), LIST).is_err());
         assert_eq!(
-            apply_patch_ordered("20000", 20000, None, Some("12345"), &ls),
+            apply_patch_ordered("20000", 20000, None, Some("12345"), LIST),
             Ok(AddResult::Present(patch_url(20000)))
         );
     }
 
     #[test]
-    fn contains_whole_identifiers_only() {
-        assert!(contains_ident(
-            "inputs.nixpkgs-patch-1 x",
+    fn mentions_identifiers_only() {
+        assert!(mentions_ident(
+            "x = inputs.nixpkgs-patch-1;",
             "nixpkgs-patch-1"
         ));
-        assert!(!contains_ident("nixpkgs-patch-12 = {", "nixpkgs-patch-1"));
-        assert!(!contains_ident("nixpkgs-patch-1-1 = {", "nixpkgs-patch-1"));
+        assert!(!mentions_ident("nixpkgs-patch-12 = 1;", "nixpkgs-patch-1"));
+        assert!(!mentions_ident(
+            "x = \"nixpkgs-patch-1\"; # nixpkgs-patch-1",
+            "nixpkgs-patch-1"
+        ));
     }
 }
