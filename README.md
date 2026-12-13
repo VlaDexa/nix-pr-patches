@@ -17,6 +17,8 @@ it becomes `<post>-1-<NAME>`, or `<pre>-0-<NAME>` with the `--pre` target rename
 
 Set `GITHUB_TOKEN` for a higher GitHub API rate limit.
 
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
+
 ## Shell completions
 
 The Nix package installs bash, zsh and fish completions. They complete commands,

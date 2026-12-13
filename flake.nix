@@ -87,7 +87,10 @@
 
           devShells.default = craneLib.devShell {
             checks = self'.checks;
-            packages = [ pkgs.git ];
+            packages = [
+              pkgs.git
+              pkgs.changie
+            ];
           };
         };
     };
