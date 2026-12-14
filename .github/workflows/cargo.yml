@@ -57,7 +57,7 @@ jobs:
       contents: write # upload release assets
     steps:
       - name: Download executable
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: nix-pr-patches-linux-x86_64
 
