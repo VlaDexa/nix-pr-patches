@@ -47,9 +47,11 @@
                 pkgs.installShellFiles
                 pkgs.makeWrapper
               ];
-              # the merged-check tests run a local git repo and http server
+              # the merged-check tests run a local git repo and http server,
+              # and read a token from nix's configuration
               nativeCheckInputs = [
                 pkgs.git
+                pkgs.nix
                 pkgs.cacert
               ];
               __darwinAllowLocalNetworking = true;

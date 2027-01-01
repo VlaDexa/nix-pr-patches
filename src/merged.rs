@@ -44,13 +44,40 @@ pub fn is_on_path(tool: &str) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
 }
 
+/// The token nix itself would use for NixOS/nixpkgs, from an `access-tokens`
+/// value (`host[/owner[/repo]]=token ...`): the most specific entry wins.
+fn nixpkgs_access_token(access_tokens: &str) -> Option<&str> {
+    ["github.com/NixOS/nixpkgs", "github.com/NixOS", "github.com"]
+        .into_iter()
+        .find_map(|scope| {
+            access_tokens
+                .split_whitespace()
+                .filter_map(|entry| entry.split_once('='))
+                .find(|(s, token)| *s == scope && !token.is_empty())
+        })
+        .map(|(_, token)| token)
+}
+
+/// The GitHub token in nix's configuration. `None` also when nix is missing or
+/// fails: the token is optional.
+fn token_from_nix() -> Option<String> {
+    let out = std::process::Command::new("nix")
+        .args(["--extra-experimental-features", "nix-command"])
+        .args(["config", "show", "access-tokens"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    nixpkgs_access_token(&String::from_utf8_lossy(&out.stdout)).map(str::to_owned)
+}
+
 /// Configuration of the merged checks. `from_env` reads the real one; the
 /// overrides exist so tests can run against local servers and repos.
 #[derive(Debug, Clone)]
 pub struct Config {
     /// Base url of the nixpkgs repo api (`NIX_PR_PATCHES_GITHUB_API`).
     pub api: String,
-    /// `GITHUB_TOKEN`, sent along for a higher rate limit.
+    /// `GITHUB_TOKEN`, or else the token in nix's `access-tokens`, sent along
+    /// for a higher rate limit.
     pub token: Option<String>,
     /// The nixpkgs git remote (`NIX_PR_PATCHES_NIXPKGS_URL`).
     pub git_url: String,
@@ -80,7 +107,7 @@ impl Config {
         Self {
             api: var("NIX_PR_PATCHES_GITHUB_API")
                 .unwrap_or_else(|| "https://api.github.com/repos/NixOS/nixpkgs".into()),
-            token: var("GITHUB_TOKEN"),
+            token: var("GITHUB_TOKEN").or_else(token_from_nix),
             git_url: var("NIX_PR_PATCHES_NIXPKGS_URL")
                 .unwrap_or_else(|| "https://github.com/NixOS/nixpkgs".into()),
             repo_dir,
@@ -290,6 +317,29 @@ mod tests {
         assert_eq!(compare_status_contained("behind"), Some(false));
         assert_eq!(compare_status_contained("diverged"), Some(false));
         assert_eq!(compare_status_contained("weird"), None);
+    }
+
+    #[test]
+    fn picks_the_nixpkgs_access_token() {
+        for (access_tokens, token) in [
+            ("github.com=a", Some("a")),
+            ("gitlab.com=x github.com=a\n", Some("a")),
+            ("github.com=a github.com/NixOS=b", Some("b")),
+            (
+                "github.com/NixOS/nixpkgs=c github.com/NixOS=b github.com=a",
+                Some("c"),
+            ),
+            ("github.com=a=b", Some("a=b")),
+            ("github.com/other=x gitlab.com=y", None),
+            ("github.com=", None),
+            ("\n", None),
+        ] {
+            assert_eq!(
+                nixpkgs_access_token(access_tokens),
+                token,
+                "{access_tokens:?}"
+            );
+        }
     }
 
     #[test]

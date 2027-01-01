@@ -73,6 +73,8 @@ impl Env {
             .args(args)
             .env_remove("GITHUB_TOKEN")
             .env_remove("COMPLETE")
+            // overrides nix.conf: no test sends the developer's own token
+            .env("NIX_CONFIG", "access-tokens =")
             // nothing listens on port 9: no test ever reaches github
             .env(
                 "NIX_PR_PATCHES_GITHUB_API",
@@ -371,8 +373,8 @@ async fn trim_removes_merged_and_keeps_the_rest() {
     );
 }
 
-#[tokio::test]
-async fn trim_uses_github_token() {
+/// Whether `trim`, run with `envs`, sends the token `tok`.
+async fn trim_sends_tok(envs: &[(&str, &str)]) -> bool {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/repos/NixOS/nixpkgs/pulls/12345"))
@@ -381,9 +383,30 @@ async fn trim_uses_github_token() {
         .mount(&server)
         .await;
     let env = Env::new(FLAKE, Some(LOCK)).with_api(&server);
-    let o = env.run_with(&["trim"], &[("GITHUB_TOKEN", "tok")]);
+    let o = env.run_with(&["trim"], envs);
     assert_ok(&o);
-    assert!(stdout(&o).contains("keeping nixpkgs-patch-12345 (not merged"));
+    stdout(&o).contains("keeping nixpkgs-patch-12345 (not merged")
+}
+
+#[tokio::test]
+async fn trim_uses_github_token() {
+    assert!(!trim_sends_tok(&[]).await);
+    assert!(
+        trim_sends_tok(&[
+            ("GITHUB_TOKEN", "tok"),
+            ("NIX_CONFIG", "access-tokens = github.com=other"),
+        ])
+        .await
+    );
+}
+
+#[tokio::test]
+async fn trim_uses_nix_access_token() {
+    if !nix_pr_patches::merged::is_on_path("nix") {
+        eprintln!("nix not on PATH, skipping");
+        return;
+    }
+    assert!(trim_sends_tok(&[("NIX_CONFIG", "access-tokens = github.com=tok")]).await);
 }
 
 #[test]

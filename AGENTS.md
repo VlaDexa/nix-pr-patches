@@ -31,10 +31,15 @@ with crane (`flake.nix`).
    is not made of Nix identifier characters) exit with status 2. Command
    errors print `error: ...` and exit with status 1.
 3. No external tool is required up front; `git` is only the fallback for the
-   merged check, which checks for it when it runs (see trim step 4).
+   merged check, which checks for it when it runs (see trim step 4), and `nix`
+   is only asked for a GitHub token (see Environment).
 
 ## Environment
-- `GITHUB_TOKEN`: sent to the github api if set (higher rate limit).
+- `GITHUB_TOKEN`: sent to the github api if set (higher rate limit). If it is
+  unset or empty, `add` and `trim` use the token that nix would use for
+  NixOS/nixpkgs: the most specific of `github.com/NixOS/nixpkgs`,
+  `github.com/NixOS` and `github.com` in `nix config show access-tokens`. If
+  nix is missing or fails, requests are sent without a token.
 - `NIX_PR_PATCHES_NIXPKGS_REPO`: where the git fallback keeps its repo.
 - `NIX_PR_PATCHES_GITHUB_API` (default
   `https://api.github.com/repos/NixOS/nixpkgs`) and
@@ -180,8 +185,8 @@ nixpkgs-patch-${PR_NUMBER} = {
    (`pulls/{PR}` -> `merged_at` / `merge_commit_sha`) and whether its merge
    commit is contained in the locked revision (`compare/{mergeCommit}...{rev}`:
    `ahead`/`identical` means contained, `behind`/`diverged` means not).
-   `GITHUB_TOKEN` is sent along if set (higher rate limit). If `pulls` itself
-   fails, the status is undetermined.
+   `GITHUB_TOKEN` or nix's token is sent along (see Environment). If `pulls`
+   itself fails, the status is undetermined.
 4. If the compare endpoint is unavailable, fall back to git the way nixpkgs PR checkers
    do (cf. nixpk.gs): a persistent local repo with only the commit graph
    (`--filter=tree:0`, no trees or blobs), kept at

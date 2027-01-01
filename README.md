@@ -15,7 +15,8 @@ after it; give both to put it between two patches. If the plain name doesn't sor
 it becomes `<post>-1-<NAME>`, or `<pre>-0-<NAME>` with the `--pre` target renamed to
 `<pre>-1`. Run `nix flake lock` afterwards.
 
-Set `GITHUB_TOKEN` for a higher GitHub API rate limit.
+For a higher GitHub API rate limit, requests use `GITHUB_TOKEN`, or else the `github.com`
+token in Nix's [`access-tokens`](https://nix.dev/manual/nix/latest/command-ref/conf-file#conf-access-tokens).
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
 
