@@ -480,12 +480,11 @@ fn insert_before(src: &str, pos: usize, block: &str) -> (usize, String) {
     }
 }
 
-/// Inserts `block` (whole lines) after the line holding `pos`.
+/// Inserts `block` (whole lines) after the line holding `pos`, or right at
+/// `pos` on a new line if something follows it on its line.
 fn insert_after(src: &str, pos: usize, block: &str) -> (usize, String) {
     let le = line_end(src, pos);
-    if le == src.len() {
-        (le, format!("\n{}", block.trim_end_matches('\n')))
-    } else if src[pos..le].trim().is_empty() {
+    if src[pos..le].trim().is_empty() {
         (le + 1, block.to_owned())
     } else {
         (pos, format!("\n{}", block.trim_end_matches('\n')))
@@ -1124,6 +1123,19 @@ mod tests {
         let (text, _, _) = added(apply_patch("1", 1, "{ inputs = { a.url = \"x\"; }; }"));
         assert!(sources(&text).is_ok(), "{text}");
         assert_eq!(names_in_order(&text), ["nixpkgs-patch-1"]);
+    }
+
+    #[test]
+    fn add_after_an_entry_on_the_last_line() {
+        let src = "{ inputs.nixpkgs-patch-5.url = \"x\"; }";
+        for post in [None, Some("5")] {
+            let (text, _, _) = added(apply_patch_ordered("7", 7, post, None, src));
+            assert_eq!(
+                names_in_order(&text),
+                ["nixpkgs-patch-5", "nixpkgs-patch-7"],
+                "{text}"
+            );
+        }
     }
 
     #[test]
