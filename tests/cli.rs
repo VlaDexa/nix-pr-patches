@@ -646,3 +646,246 @@ fn add_pre_renames_target_in_lock() {
         )
     );
 }
+
+// ---- flake-file --------------------------------------------------------------
+
+/// The flake.nix that flake-file generates from [`MODULES`].
+const GENERATED: &str = r#"# DO-NOT-EDIT. This file was auto-generated using github:denful/flake-file.
+# Use `nix run .#write-flake` to regenerate it.
+{
+  outputs = inputs: inputs.flake-parts.lib.mkFlake { inherit inputs; } (inputs.import-tree ./modules);
+
+  inputs = {
+    flake-file.url = "github:denful/flake-file";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    nixpkgs-patch-12345 = {
+      url = "https://github.com/NixOS/nixpkgs/pull/12345.patch";
+      flake = false;
+    };
+    nixpkgs-patch-20000 = {
+      url = "https://github.com/NixOS/nixpkgs/pull/20000.patch";
+      flake = false;
+    };
+    nixpkgs-patcher.url = "github:gepbird/nixpkgs-patcher";
+  };
+}
+"#;
+
+const CORE: &str = r#"{ inputs, ... }:
+{
+  imports = [ inputs.flake-file.flakeModules.default ];
+  flake-file.inputs = {
+    flake-file.url = "github:denful/flake-file";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  };
+}
+"#;
+
+const PATCHES: &str = r#"{ inputs, lib, ... }:
+let
+  patched = true;
+in
+{
+  flake-file.inputs.nixpkgs-patcher.url = "github:gepbird/nixpkgs-patcher";
+  # broken since { forever }
+  flake-file.inputs.nixpkgs-patch-12345.url = "https://github.com/NixOS/nixpkgs/pull/12345.patch";
+  flake-file.inputs.nixpkgs-patch-20000 = {
+    url = "https://github.com/NixOS/nixpkgs/pull/20000.patch";
+    flake = false;
+  };
+}
+"#;
+
+/// Half of the input `nixpkgs-patch-12345` and a use of it.
+const SERVER: &str = r"{ inputs, lib, ... }:
+{
+  config = lib.mkMerge [
+    { flake-file = { inputs.nixpkgs-patch-12345.flake = false; }; }
+    (lib.mkIf true { flake.patch = inputs.nixpkgs-patch-12345; })
+  ];
+}
+";
+
+const MODULES: [(&str, &str); 3] = [
+    ("modules/core.nix", CORE),
+    ("modules/hosts/server.nix", SERVER),
+    ("modules/patches.nix", PATCHES),
+];
+
+impl Env {
+    /// A flake-file project with the given modules and flake.nix.
+    fn flake_file(flake: &str, modules: &[(&str, &str)], lock: Option<&str>) -> Self {
+        let env = Self::new(flake, lock);
+        for (path, text) in modules {
+            env.write(path, text);
+        }
+        env
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let path = self.dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.dir.path().join(path)).unwrap()
+    }
+
+    /// Checks that the files are exactly `modules`, and flake.nix untouched.
+    #[track_caller]
+    fn assert_modules(&self, modules: &[(&str, &str)]) {
+        assert_eq!(self.flake(), GENERATED, "flake.nix is generated");
+        for (path, text) in modules {
+            assert_eq!(self.read(path), *text, "{path}");
+        }
+    }
+}
+
+/// A mock api for which 12345 is merged into the locked nixpkgs, and no other
+/// PR that is used here.
+async fn merged_12345() -> MockServer {
+    let server = MockServer::start().await;
+    mock_json(&server, "pulls/12345", 200, MERGED).await;
+    mock_json(
+        &server,
+        "compare/m...lockedrev",
+        200,
+        r#"{"status":"ahead"}"#,
+    )
+    .await;
+    mock_json(&server, "pulls/20000", 200, OPEN).await;
+    server
+}
+
+#[test]
+fn flake_file_list_reads_the_modules() {
+    // flake.nix is out of date: it has none of the patches
+    let stale = "# auto-generated using github:vic/flake-file\n{ inputs = { }; }\n";
+    let env = Env::flake_file(stale, &MODULES, None);
+    let o = env.run(&["list"]);
+    assert_ok(&o);
+    assert_eq!(
+        stdout(&o),
+        "nixpkgs-patch-12345  #12345  https://github.com/NixOS/nixpkgs/pull/12345.patch\n\
+         nixpkgs-patch-20000  #20000  https://github.com/NixOS/nixpkgs/pull/20000.patch\n"
+    );
+    let env = Env::flake_file(GENERATED, &MODULES[..1], None);
+    assert_eq!(
+        stdout(&env.run(&["list"])),
+        "no nixpkgs-patch inputs in the flake-file modules\n"
+    );
+}
+
+#[test]
+fn flake_file_ignores_files_that_are_not_modules_of_the_project() {
+    let env = Env::flake_file(GENERATED, &MODULES, None);
+    let other = "{ flake-file.inputs.nixpkgs-patch-1.url = \"x\"; }";
+    env.write(".git/HEAD", "");
+    env.write(".gitignore", "/build\n");
+    env.write("build/m.nix", other);
+    env.write(".hidden/m.nix", other);
+    env.write("templates/t/flake.nix", "{ }");
+    env.write("templates/t/modules/m.nix", other);
+    env.write("modules/m.txt", other);
+    assert!(!stdout(&env.run(&["list"])).contains("nixpkgs-patch-1 "));
+    env.write("modules/m.nix", other);
+    assert!(stdout(&env.run(&["list"])).contains("nixpkgs-patch-1 "));
+}
+
+#[test]
+fn flake_file_names_the_module_that_does_not_parse() {
+    let env = Env::flake_file(GENERATED, &MODULES, Some(LOCK));
+    env.write("modules/broken.nix", "{ inputs.nixpkgs-patch-1.url = ");
+    for args in [&["list"][..], &["trim"]] {
+        let o = env.run(args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&o).contains("error: modules/broken.nix: could not parse"),
+            "{args:?}: {}",
+            stderr(&o)
+        );
+    }
+    env.assert_modules(&MODULES);
+}
+
+#[tokio::test]
+async fn flake_file_trim_edits_the_modules() {
+    let server = merged_12345().await;
+    let env = Env::flake_file(GENERATED, &MODULES, Some(LOCK)).with_api(&server);
+    let o = env.run(&["trim"]);
+    assert_ok(&o);
+    let out = stdout(&o);
+    assert!(out.contains("  removing nixpkgs-patch-12345 (merged into lockedrev)"));
+    assert!(out.contains("  keeping nixpkgs-patch-20000 (not merged into lockedrev)"));
+    assert!(
+        out.contains("trimmed 1 patch input(s) from modules/hosts/server.nix, modules/patches.nix"),
+        "{out}"
+    );
+    assert!(
+        out.ends_with(
+            "run `nix run .#write-flake` to regenerate flake.nix, \
+             then `nix flake lock` to clean up flake.lock\n"
+        ),
+        "{out}"
+    );
+    assert_eq!(stderr(&o), "");
+    env.assert_modules(&[
+        MODULES[0],
+        (
+            "modules/hosts/server.nix",
+            &SERVER.replace("inputs.nixpkgs-patch-12345.flake = false;", ""),
+        ),
+        (
+            "modules/patches.nix",
+            &PATCHES.replace(
+                "  flake-file.inputs.nixpkgs-patch-12345.url = \"https://github.com/NixOS/nixpkgs/pull/12345.patch\";\n",
+                "",
+            ),
+        ),
+    ]);
+}
+
+#[tokio::test]
+async fn flake_file_trim_warns_about_inputs_only_in_flake_nix() {
+    let server = merged_12345().await;
+    // no module defines 12345 or 20000
+    let modules = &MODULES[..1];
+    let env = Env::flake_file(GENERATED, modules, Some(LOCK)).with_api(&server);
+    let o = env.run(&["trim"]);
+    assert_ok(&o);
+    assert!(
+        stderr(&o).contains(
+            "warning: no module defines nixpkgs-patch-12345, nixpkgs-patch-20000, \
+             leaving them in flake.nix"
+        ),
+        "{}",
+        stderr(&o)
+    );
+    assert!(stdout(&o).contains("nothing to trim"));
+    env.assert_modules(modules);
+}
+
+#[test]
+fn flake_file_add_does_not_touch_flake_nix() {
+    let env = Env::flake_file(GENERATED, &MODULES, None);
+    for args in [&["30000"][..], &["30000", "--pre", "12345"]] {
+        let o = env.run(args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(stderr(&o).contains("error: flake.nix is generated by flake-file"));
+    }
+    env.assert_modules(&MODULES);
+}
+
+#[test]
+fn flake_file_targets_complete_from_the_modules() {
+    let env = Env::flake_file(
+        "# auto-generated using github:vic/flake-file\n{ inputs = { }; }\n",
+        &MODULES,
+        None,
+    );
+    assert_eq!(
+        complete(&env, &["1", "--pre", ""]),
+        ["nixpkgs-patch-12345", "nixpkgs-patch-20000"]
+    );
+}

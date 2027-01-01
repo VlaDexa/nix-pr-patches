@@ -150,10 +150,13 @@ mod tests {
 "#;
 
     fn sources() -> Sources {
-        Sources::new(vec![SourceFile {
-            path: "flake.nix".into(),
-            text: SRC.into(),
-        }])
+        Sources::new(
+            vec![SourceFile {
+                path: "flake.nix".into(),
+                text: SRC.into(),
+            }],
+            None,
+        )
         .unwrap()
     }
 

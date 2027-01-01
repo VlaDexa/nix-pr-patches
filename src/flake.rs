@@ -1,4 +1,5 @@
 //! The flake's inputs: the files that define them, and the edits to those.
+//! That is flake.nix, or the modules that flake-file generates it from.
 //!
 //! Files are parsed with rnix into lossless syntax trees; edits are splices at
 //! the byte ranges of their nodes, so everything outside an edit (formatting,
@@ -7,6 +8,7 @@
 //! entries, and one input can be spread over several entries
 //! (`x.url = ...; x.flake = false;`).
 
+use crate::flake_file;
 use rnix::ast::{self, AstNode, HasEntry, InterpolPart};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -74,9 +76,12 @@ pub struct Entry {
     pub range: Range<usize>,
     /// The bytes of the input's name in its attribute path.
     pub name_range: Range<usize>,
-    /// What is written before the name: nothing in an `inputs = { }` block,
-    /// `inputs.` in a top-level entry.
+    /// What is written before the name: nothing in an `inputs = { }` block, else
+    /// e.g. `inputs.` or `flake-file.inputs.`.
     pub prefix: String,
+    /// Whether a new input can go next to it. An entry in a module can be in a
+    /// conditional set or in a function's argument, where it cannot.
+    pub open: bool,
 }
 
 /// A managed `nixpkgs-patch-*` input.
@@ -116,10 +121,14 @@ struct Edit {
     text: String,
 }
 
-/// The files that define the flake's inputs, and the managed inputs in them.
+/// The files that define the flake's inputs, and the managed inputs in them,
+/// merged by name: one input can be spread over several files.
 #[derive(Debug)]
 pub struct Sources {
+    /// flake.nix, or the modules it is generated from.
     files: Vec<SourceFile>,
+    /// The flake.nix that flake-file generates from `files`. Never edited.
+    generated: Option<SourceFile>,
     inputs: Vec<ManagedInput>,
 }
 
@@ -146,15 +155,25 @@ fn attr_name(a: &ast::Attr) -> Option<String> {
     }
 }
 
-/// The static `url = "..."` of an input given as an attribute set.
-fn url_in_set(set: &ast::AttrSet) -> Option<String> {
-    set.attrpath_values().find_map(|e| {
-        let attrs: Vec<_> = e.attrpath()?.attrs().collect();
-        match (attrs.as_slice(), e.value()?) {
-            ([a], ast::Expr::Str(s)) if attr_name(a).as_deref() == Some("url") => static_str(&s),
-            _ => None,
-        }
-    })
+/// The string `expr` is written as, looking through function calls
+/// (`lib.mkDefault "..."`).
+fn string(expr: ast::Expr) -> Option<String> {
+    match expr {
+        ast::Expr::Str(s) => static_str(&s),
+        ast::Expr::Paren(e) => string(e.expr()?),
+        ast::Expr::Apply(e) => string(e.argument()?),
+        _ => None,
+    }
+}
+
+/// The name of the function `apply` calls: `mkIf` for `lib.mkIf c { }`.
+fn callee(apply: &ast::Apply) -> Option<String> {
+    match apply.lambda()? {
+        ast::Expr::Apply(inner) => callee(&inner),
+        ast::Expr::Select(s) => attr_name(&s.attrpath()?.attrs().last()?),
+        ast::Expr::Ident(i) => i.ident_token().map(|t| t.text().to_owned()),
+        _ => None,
+    }
 }
 
 /// The indentation of the line containing `pos`.
@@ -172,72 +191,178 @@ fn line_end(src: &str, pos: usize) -> usize {
     src[pos..].find('\n').map_or(src.len(), |i| pos + i)
 }
 
+/// How far an attribute path has come towards an input's name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// At the top of flake.nix.
+    Flake,
+    /// At the top of a flake-file module.
+    Module,
+    /// In a module's `config`.
+    Config,
+    /// In a module's `flake-file`.
+    FlakeFile,
+    /// In `inputs`: an input's name comes next.
+    Inputs,
+}
+
+impl Scope {
+    /// The scope in the attribute `attr`, if inputs can be defined there.
+    fn enter(self, attr: &str) -> Option<Self> {
+        match (self, attr) {
+            // flake-file's `flakeModules.flake` makes `inputs` an alias of
+            // `flake-file.inputs`
+            (Self::Flake | Self::Module | Self::Config | Self::FlakeFile, "inputs") => {
+                Some(Self::Inputs)
+            }
+            (Self::Module | Self::Config, "flake-file") => Some(Self::FlakeFile),
+            (Self::Module, "config") => Some(Self::Config),
+            _ => None,
+        }
+    }
+}
+
 /// Collects the managed inputs of one file.
 struct Scan<'a> {
     file: usize,
     src: &'a str,
+    /// What the file is: [`Scope::Flake`] or [`Scope::Module`].
+    top: Scope,
     /// The inputs of all files so far: one input can be spread over files.
     inputs: &'a mut Vec<ManagedInput>,
     /// Where the file has room for a new input.
     slot: Option<Slot>,
 }
 
+/// Adds the managed inputs in `f`, the file with index `file`, to `inputs`.
+/// Returns where the file has room for a new one.
+fn scan(
+    file: usize,
+    f: &SourceFile,
+    top: Scope,
+    inputs: &mut Vec<ManagedInput>,
+) -> Result<Option<Slot>, String> {
+    let mut scan = Scan {
+        file,
+        src: &f.text,
+        top,
+        inputs,
+        slot: None,
+    };
+    scan.run()
+        .map_err(|e| format!("{}: {e}", f.path.display()))?;
+    Ok(scan.slot)
+}
+
 impl Scan<'_> {
-    fn flake(&mut self) -> Result<(), String> {
+    fn run(&mut self) -> Result<(), String> {
         let root = rnix::Root::parse(self.src)
             .ok()
             .map_err(|e| format!("could not parse: {e}"))?;
-        let Some(ast::Expr::AttrSet(top)) = root.expr() else {
+        let sets = root.expr().map_or_else(Vec::new, |e| self.sets(e, true));
+        if sets.is_empty() && self.top == Scope::Flake {
             return Err("not an attribute set".into());
-        };
-        for entry in top.attrpath_values() {
-            let Some(attrpath) = entry.attrpath() else {
-                continue;
-            };
-            let attrs: Vec<_> = attrpath.attrs().collect();
-            if attrs.first().and_then(attr_name).as_deref() != Some("inputs") {
-                continue;
+        }
+        for (set, open) in sets {
+            self.attrs(&set, self.top, open);
+        }
+        Ok(())
+    }
+
+    /// The attribute sets that `expr` is made of, and whether a new input can
+    /// go in them. In flake.nix that is only `expr` itself. Modules can have
+    /// functions, conditions, lists and function calls around them. A new input
+    /// would then depend on the condition, or be an argument to a function that
+    /// may not expect it.
+    fn sets(&self, expr: ast::Expr, open: bool) -> Vec<(ast::AttrSet, bool)> {
+        use ast::Expr;
+        let (parts, open) = match expr {
+            Expr::AttrSet(set) => return vec![(set, open)],
+            _ if self.top == Scope::Flake => return vec![],
+            Expr::Paren(e) => (vec![e.expr()], open),
+            Expr::Lambda(e) => (vec![e.body()], open),
+            Expr::LetIn(e) => (vec![e.body()], open),
+            Expr::With(e) => (vec![e.body()], open),
+            Expr::Assert(e) => (vec![e.body()], open),
+            Expr::List(e) => (e.items().map(Some).collect(), open),
+            Expr::IfElse(e) => (vec![e.body(), e.else_body()], false),
+            Expr::BinOp(e) => (vec![e.lhs(), e.rhs()], false),
+            Expr::Apply(e) => {
+                let open = open && matches!(callee(&e).as_deref(), Some("mkMerge" | "mkFlake"));
+                (vec![e.lambda(), e.argument()], open)
             }
-            match (&attrs[1..], entry.value()) {
-                ([], Some(ast::Expr::AttrSet(set))) => {
-                    self.slot = Slot::at_end_of(&set, self.src);
-                    for inner in set.attrpath_values() {
-                        let Some(path) = inner.attrpath() else {
-                            continue;
-                        };
-                        self.entry(&inner, &path.attrs().collect::<Vec<_>>());
-                    }
-                }
-                (path @ [name, ..], _) => {
-                    let (range, name) = (range(&entry), range(name));
+            _ => return vec![],
+        };
+        parts
+            .into_iter()
+            .flatten()
+            .flat_map(|e| self.sets(e, open))
+            .collect()
+    }
+
+    /// Collects the inputs in `set`, whose attributes are in `scope`.
+    fn attrs(&mut self, set: &ast::AttrSet, scope: Scope, open: bool) {
+        for entry in set.attrpath_values() {
+            if let Some(path) = entry.attrpath() {
+                self.entry(&entry, &path.attrs().collect::<Vec<_>>(), scope, open);
+            }
+        }
+    }
+
+    /// Collects the inputs in `entry`, whose attribute path in `scope` is `path`.
+    fn entry(
+        &mut self,
+        entry: &ast::AttrpathValue,
+        path: &[ast::Attr],
+        mut scope: Scope,
+        open: bool,
+    ) {
+        for (i, attr) in path.iter().enumerate() {
+            if scope == Scope::Inputs {
+                let (range, name) = (range(entry), range(attr));
+                if i > 0 && open {
                     self.slot = Some(Slot {
                         at: At::After(range.end),
                         prefix: self.src[range.start..name.start].to_owned(),
                         indent: line_indent(self.src, range.end).to_owned(),
                     });
-                    self.entry(&entry, path);
                 }
-                _ => {}
+                self.input(entry, attr, &path[i + 1..], open);
+                return;
             }
+            let Some(inner) = attr_name(attr).and_then(|a| scope.enter(&a)) else {
+                return;
+            };
+            scope = inner;
         }
-        Ok(())
+        for (set, open) in entry.value().map_or_else(Vec::new, |e| self.sets(e, open)) {
+            if scope == Scope::Inputs && open {
+                self.slot = Slot::at_end_of(&set, self.src);
+            }
+            self.attrs(&set, scope, open);
+        }
     }
 
-    /// Records an entry whose attribute path (after `inputs`) is `path`, if it
-    /// is a managed input's.
-    fn entry(&mut self, entry: &ast::AttrpathValue, path: &[ast::Attr]) {
-        let Some((name_attr, rest)) = path.split_first() else {
-            return;
-        };
+    /// Records an entry that defines `rest` of the input named by `name_attr`,
+    /// if that is a managed input.
+    fn input(
+        &mut self,
+        entry: &ast::AttrpathValue,
+        name_attr: &ast::Attr,
+        rest: &[ast::Attr],
+        open: bool,
+    ) {
         let Some(name) = attr_name(name_attr).filter(|n| n.starts_with(PATCH_PREFIX)) else {
             return;
         };
-        let rest: Vec<_> = rest.iter().map(attr_name).collect();
-        let url = match (rest.as_slice(), entry.value()) {
-            ([], Some(ast::Expr::AttrSet(set))) => url_in_set(&set),
-            ([Some(u)], Some(ast::Expr::Str(s))) if u == "url" => static_str(&s),
+        let url = entry.value().and_then(|value| match rest {
+            [] => self
+                .sets(value, open)
+                .iter()
+                .find_map(|(set, _)| self.url_in_set(set)),
+            [attr] => self.url(attr, value),
             _ => None,
-        };
+        });
         let i = self
             .inputs
             .iter()
@@ -258,6 +383,7 @@ impl Scan<'_> {
             prefix: self.src[range.start..name_range.start].to_owned(),
             range,
             name_range,
+            open,
         });
         if input.url.is_none() {
             input.url = url;
@@ -269,6 +395,29 @@ impl Scan<'_> {
                 .collect();
             digits.parse().ok()
         });
+    }
+
+    /// The static `url = "..."` of an input given as an attribute set.
+    fn url_in_set(&self, set: &ast::AttrSet) -> Option<String> {
+        set.attrpath_values().find_map(|e| {
+            let attrs: Vec<_> = e.attrpath()?.attrs().collect();
+            let [attr] = attrs.as_slice() else {
+                return None;
+            };
+            self.url(attr, e.value()?)
+        })
+    }
+
+    /// `value` if it is a static string and `attr` is `url`.
+    fn url(&self, attr: &ast::Attr, value: ast::Expr) -> Option<String> {
+        if attr_name(attr)? != "url" {
+            return None;
+        }
+        match value {
+            ast::Expr::Str(s) => static_str(&s),
+            _ if self.top == Scope::Flake => None,
+            value => string(value),
+        }
     }
 }
 
@@ -409,33 +558,59 @@ pub enum AddResult {
 }
 
 impl Sources {
-    /// Reads the files that define the inputs of the flake at `flake_path`.
+    /// Reads the files that define the inputs of the flake at `flake_path`:
+    /// that file, or the project's modules if flake-file generates it.
     ///
     /// # Errors
     ///
-    /// When a file cannot be read or parsed.
+    /// When a file cannot be read, or one that can have managed inputs cannot
+    /// be parsed.
     pub fn load(flake_path: &Path) -> Result<Self, String> {
-        Self::new(vec![SourceFile::read(flake_path)?])
+        let flake = SourceFile::read(flake_path)?;
+        if !flake_file::generates(&flake.text) {
+            return Self::new(vec![flake], None);
+        }
+        let modules = flake_file::module_files(flake_path)?
+            .iter()
+            .map(|p| SourceFile::read(p))
+            .collect::<Result<_, _>>()?;
+        Self::new(modules, Some(flake))
     }
 
-    /// The managed inputs in `files`.
+    /// The managed inputs in `files`: a flake.nix, or the modules that the
+    /// flake.nix `generated` is generated from.
     ///
     /// # Errors
     ///
-    /// When a file cannot be parsed.
-    pub fn new(files: Vec<SourceFile>) -> Result<Self, String> {
-        let mut inputs = Vec::new();
-        for (file, f) in files.iter().enumerate() {
-            Scan {
-                file,
-                src: &f.text,
-                inputs: &mut inputs,
-                slot: None,
+    /// When a file that can have managed inputs cannot be parsed.
+    pub fn new(files: Vec<SourceFile>, generated: Option<SourceFile>) -> Result<Self, String> {
+        let mut sources = Self {
+            files,
+            generated,
+            inputs: vec![],
+        };
+        let top = sources.top();
+        for (file, f) in sources.files.iter().enumerate() {
+            if top == Scope::Flake || f.text.contains(PATCH_PREFIX) {
+                scan(file, f, top, &mut sources.inputs)?;
             }
-            .flake()
-            .map_err(|e| format!("{}: {e}", f.path.display()))?;
         }
-        Ok(Self { files, inputs })
+        Ok(sources)
+    }
+
+    /// Whether flake-file generates flake.nix, so that modules define the inputs.
+    #[must_use]
+    pub const fn is_generated(&self) -> bool {
+        self.generated.is_some()
+    }
+
+    /// What the files are.
+    const fn top(&self) -> Scope {
+        if self.is_generated() {
+            Scope::Module
+        } else {
+            Scope::Flake
+        }
     }
 
     /// The managed inputs in source order.
@@ -447,13 +622,38 @@ impl Sources {
     /// Where the inputs are, for messages.
     #[must_use]
     pub fn location(&self) -> String {
-        self.files[0].path.display().to_string()
+        if self.is_generated() {
+            "the flake-file modules".into()
+        } else {
+            self.files[0].path.display().to_string()
+        }
     }
 
     /// Whether nixpkgs-patcher is referenced anywhere.
     #[must_use]
     pub fn has_nixpkgs_patcher(&self) -> bool {
-        self.files.iter().any(|f| has_nixpkgs_patcher(&f.text))
+        self.files
+            .iter()
+            .chain(&self.generated)
+            .any(|f| has_nixpkgs_patcher(&f.text))
+    }
+
+    /// The managed inputs that are in the generated flake.nix but in no module:
+    /// flake.nix is out of date, or a module computes them.
+    ///
+    /// # Errors
+    ///
+    /// When the generated flake.nix cannot be parsed.
+    pub fn only_generated(&self) -> Result<Vec<String>, String> {
+        let mut inputs = Vec::new();
+        if let Some(flake) = &self.generated {
+            scan(0, flake, Scope::Flake, &mut inputs)?;
+        }
+        Ok(inputs
+            .into_iter()
+            .map(|i| i.name)
+            .filter(|n| !self.inputs.iter().any(|i| i.name == *n))
+            .collect())
     }
 
     /// The input `target` refers to: a PR number (matched against the inputs'
@@ -560,7 +760,7 @@ impl Sources {
         let (a, b) = self.resolve_order(post, pre)?;
         let (name, renamed) = self.free_name(name, a, b)?;
         let src = &self.files[file].text;
-        let here = |e: &&Entry| e.file == file;
+        let here = |e: &&Entry| e.file == file && e.open;
         let above = b
             .and_then(|b| b.entries.iter().find(here))
             .map(|e| Slot::beside(e, At::Before(e.range.start), src));
@@ -644,14 +844,7 @@ impl Sources {
     /// Where the file with index `file` has room for a new input.
     fn append_slot(&self, file: usize) -> Result<Slot, String> {
         let f = &self.files[file];
-        let mut scan = Scan {
-            file,
-            src: &f.text,
-            inputs: &mut vec![],
-            slot: None,
-        };
-        scan.flake()?;
-        scan.slot
+        scan(file, f, self.top(), &mut vec![])?
             .ok_or_else(|| format!("no inputs found in {}", f.path.display()))
     }
 
@@ -740,10 +933,13 @@ mod tests {
     use super::*;
 
     fn sources(src: &str) -> Result<Sources, String> {
-        Sources::new(vec![SourceFile {
-            path: "flake.nix".into(),
-            text: src.into(),
-        }])
+        Sources::new(
+            vec![SourceFile {
+                path: "flake.nix".into(),
+                text: src.into(),
+            }],
+            None,
+        )
     }
 
     fn find_managed_inputs(src: &str) -> Result<Vec<ManagedInput>, String> {
@@ -1303,5 +1499,121 @@ mod tests {
             "x = \"nixpkgs-patch-1\"; # nixpkgs-patch-1",
             "nixpkgs-patch-1"
         ));
+    }
+
+    fn modules(texts: &[&str]) -> Result<Sources, String> {
+        let file = |path: String, text: &str| SourceFile {
+            path: path.into(),
+            text: text.into(),
+        };
+        Sources::new(
+            texts
+                .iter()
+                .enumerate()
+                .map(|(i, t)| file(format!("{i}.nix"), t))
+                .collect(),
+            Some(file("flake.nix".into(), "{ }")),
+        )
+    }
+
+    /// The names and PRs of the inputs in the module `src`.
+    fn module_inputs(src: &str) -> Vec<(String, Option<u64>)> {
+        let inputs = modules(&[src]).unwrap().inputs;
+        inputs.into_iter().map(|i| (i.name, i.pr)).collect()
+    }
+
+    #[test]
+    fn finds_inputs_in_every_spelling_of_a_module() {
+        let input = r#"nixpkgs-patch-a = { url = "https://github.com/NixOS/nixpkgs/pull/7.patch"; flake = false; };"#;
+        for module in [
+            "{ flake-file.inputs = { INPUT }; }",
+            "{ flake-file = { inputs = { INPUT }; }; }",
+            "{ flake-file = { inputs.INPUT }; }",
+            "{ flake-file.inputs.INPUT }",
+            "{ inputs = { INPUT }; }",
+            "{ inputs.INPUT }",
+            "{ config.flake-file.inputs.INPUT }",
+            "{ config = { flake-file = { inputs.INPUT }; }; }",
+            "{ config.inputs.INPUT }",
+            "{ \"flake-file\".\"inputs\".INPUT }",
+            "{ lib, ... }: { flake-file.inputs.INPUT }",
+            "{ ... }@top: { x, ... }: ({ flake-file.inputs.INPUT })",
+            "{ lib, ... }: let x = 1; in with lib; assert true; rec { flake-file.inputs.INPUT }",
+            "{ lib, c, ... }: { config = lib.mkIf c { flake-file.inputs.INPUT }; }",
+            "{ lib, c, ... }: { config = lib.mkMerge [ { } (lib.mkIf c { inputs.INPUT }) ]; }",
+            "{ lib, c, ... }: { flake-file.inputs = lib.optionalAttrs c { INPUT }; }",
+            "{ lib, c, ... }: { flake-file.inputs = { } // (if c then { INPUT } else { }); }",
+            "inputs: inputs.flake-parts.lib.mkFlake { inherit inputs; } { flake-file.inputs.INPUT }",
+        ] {
+            assert_eq!(
+                module_inputs(&module.replace("INPUT", input)),
+                [("nixpkgs-patch-a".into(), Some(7))],
+                "{module}"
+            );
+        }
+        let url = r#"lib.mkDefault "https://github.com/NixOS/nixpkgs/pull/7.patch""#;
+        for src in [
+            format!("{{ lib, ... }}: {{ inputs.nixpkgs-patch-a.url = {url}; }}"),
+            format!(
+                "{{ lib, c, ... }}: {{ inputs.nixpkgs-patch-a = lib.mkIf c {{ url = {url}; }}; }}"
+            ),
+        ] {
+            assert_eq!(
+                module_inputs(&src),
+                [("nixpkgs-patch-a".into(), Some(7))],
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_attributes_of_a_module_are_not_inputs() {
+        for src in [
+            "let inputs.nixpkgs-patch-1.url = \"x\"; in { }",
+            "let flake-file.inputs = { nixpkgs-patch-1.url = \"x\"; }; in { inherit flake-file; }",
+            "{ perSystem.inputs.nixpkgs-patch-1.url = \"x\"; }",
+            "{ flake-file.nixpkgs-patch-1.url = \"x\"; }",
+            "{ flake-file.config.inputs.nixpkgs-patch-1.url = \"x\"; }",
+            "{ flake-file.inputs.nixpkgs.inputs.nixpkgs-patch-1.follows = \"x\"; }",
+            "{ flake-file.inputs.bcachefs-nixpkgs-patch-1.url = \"x\"; }",
+            "{ nixpkgs-patch-1.url = \"x\"; }",
+        ] {
+            assert_eq!(module_inputs(src), [], "{src}");
+        }
+    }
+
+    #[test]
+    fn inputs_are_merged_across_modules() {
+        let sources = modules(&[
+            "{ flake-file.inputs.nixpkgs-patch-a.flake = false; }",
+            "{ }",
+            "{ inputs.nixpkgs-patch-a.url = \"https://github.com/NixOS/nixpkgs/pull/7.diff\"; }",
+        ])
+        .unwrap();
+        let [input] = sources.inputs() else {
+            panic!("expected one input, got {:?}", sources.inputs());
+        };
+        assert_eq!(
+            (input.name.as_str(), input.pr),
+            ("nixpkgs-patch-a", Some(7))
+        );
+        assert_eq!(
+            sources.files_of(input),
+            ["0.nix", "2.nix"].map(PathBuf::from)
+        );
+        let removed = sources.remove(&[input]);
+        let texts: Vec<_> = removed.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["{  }", "{  }"],
+            "the module without it is unchanged"
+        );
+    }
+
+    #[test]
+    fn only_modules_with_patches_are_parsed() {
+        assert!(modules(&["{ not nix"]).is_ok());
+        let error = modules(&["{ }", "{ inputs.nixpkgs-patch-1"]).unwrap_err();
+        assert!(error.starts_with("1.nix: could not parse"), "{error}");
     }
 }

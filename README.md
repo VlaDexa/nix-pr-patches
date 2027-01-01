@@ -19,6 +19,12 @@ Set `GITHUB_TOKEN` for a higher GitHub API rate limit.
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
 
+## flake-file
+
+If [flake-file](https://github.com/denful/flake-file) generates your `flake.nix`,
+`list` and `trim` work on your modules and leave `flake.nix` alone. Run
+`nix run .#write-flake` and then `nix flake lock` afterwards.
+
 ## Shell completions
 
 The Nix package installs bash, zsh and fish completions. They complete commands,

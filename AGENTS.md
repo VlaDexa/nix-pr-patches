@@ -10,6 +10,8 @@ with crane (`flake.nix`).
   inputs in them (one input can have several entries). Files are parsed with
   rnix (a lossless Nix syntax tree): edits are splices at node ranges, so
   formatting and comments outside an edit are kept.
+- `src/flake_file.rs`: flake-file projects: detecting them and finding their
+  modules.
 - `src/lock.rs`: the locked nixpkgs from flake.lock.
 - `src/merged.rs`: the merged check (github api, git fallback).
 - `src/commands.rs`: the commands (file IO and output).
@@ -39,7 +41,28 @@ with crane (`flake.nix`).
   `NIX_PR_PATCHES_NIXPKGS_URL` (default `https://github.com/NixOS/nixpkgs`):
   where the merged check goes; used by the tests to stay off the network.
 
+## flake-file projects
+[flake-file](https://github.com/denful/flake-file) generates flake.nix from
+Nix modules, so edits to flake.nix are lost the next time it is generated.
+1. A project uses flake-file if flake.nix mentions `vic/flake-file` or
+   `denful/flake-file` in any case (the default header comment and the input
+   url both do), not followed by another identifier character
+   (`vic/flake-file-foo`).
+2. All commands and the completions then work on the project's modules instead
+   of flake.nix, which is never written. The modules are all `*.nix` files under
+   flake.nix's directory, sorted by path, without git-ignored files, hidden
+   files, symlinks, flake.nix itself, and directories with a flake.nix of their
+   own. Only those that contain `nixpkgs-patch-` are parsed. A syntax error in
+   one is an error that names the file.
+3. An input is an attribute of `flake-file.inputs`, or of its alias `inputs`
+   (from flake-file's `flakeModules.flake`), both also under `config`. Any way to
+   write that attribute path counts, and so does one inside functions, `let`,
+   `with`, `if`, lists and function calls (`lib.mkIf c { ... }`,
+   `lib.mkMerge [ ... ]`). `let` bindings do not. One input can be spread over
+   several files.
+
 ## Adding a patch: `nix-pr-patches <PR_NUMBER> [NAME] [--post TARGET] [--pre TARGET]`
+0. In a flake-file project, stop with an error: flake.nix is generated.
 1. Parse flake.nix with rnix (a syntax error is an error) and find the
    managed inputs. Inputs may be written in an `inputs = { ... };` block or
    as top-level `inputs.<name>... = ...;` entries, with plain or quoted
@@ -142,6 +165,11 @@ nixpkgs-patch-${PR_NUMBER} = {
    anything whose status could not be determined. Afterwards tell the user
    to run `nix flake lock` to clean up flake.lock. A missing or unusable
    flake.lock is an error (when there are patch inputs to check).
+   In a flake-file project the inputs are removed from every module that
+   defines them, and the user is told to run `nix run .#write-flake` before
+   `nix flake lock`. If flake.nix has managed inputs that no module defines
+   (it is out of date, or a module computes them), warn that they are left
+   alone, before anything else.
 
 If the agent is changing program steps, AGENTS.md should be updated to reflect that.
 
