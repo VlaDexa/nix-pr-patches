@@ -1,3 +1,0 @@
-kind: Fixed
-body: '`--pre` no longer garbles the names when its target shares a line with the opening brace (`inputs = { nixpkgs-patch-1.url = ...; };`).'
-time: 2027-01-01T02:22:06.486291592+01:00

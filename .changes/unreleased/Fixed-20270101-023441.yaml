@@ -1,3 +1,0 @@
-kind: Fixed
-body: Adding a patch after an `inputs.` entry on the last line of a flake.nix without a trailing newline no longer puts it behind the closing brace.
-time: 2027-01-01T02:34:41.894267096+01:00

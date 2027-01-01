@@ -1,3 +1,0 @@
-kind: Fixed
-body: Adding a patch under a name that another patch input already has is now an error, instead of writing a second input with that name (which Nix rejects).
-time: 2027-01-01T02:23:23.104364468+01:00
