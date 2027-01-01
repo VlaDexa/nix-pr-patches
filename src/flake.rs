@@ -1,7 +1,7 @@
-//! Parsing and editing `flake.nix` with rnix.
+//! The flake's inputs: the files that define them, and the edits to those.
 //!
-//! The flake is parsed into a lossless syntax tree; edits are splices at the
-//! byte ranges of its nodes, so everything outside an edit (formatting,
+//! Files are parsed with rnix into lossless syntax trees; edits are splices at
+//! the byte ranges of their nodes, so everything outside an edit (formatting,
 //! comments) is kept as written. Inputs can be written as an
 //! `inputs = { ... };` block or as top-level `inputs.<name>... = ...;`
 //! entries, and one input can be spread over several entries
@@ -9,6 +9,7 @@
 
 use rnix::ast::{self, AstNode, HasEntry, InterpolPart};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 /// The prefix of managed patch input names. Inputs whose name does not start
 /// with this (e.g. `bcachefs-nixpkgs-patch-429126`) are not managed.
@@ -57,6 +58,27 @@ pub fn mentions_ident(src: &str, word: &str) -> bool {
     rnix::tokenize(src).any(|(kind, text)| kind == rnix::SyntaxKind::TOKEN_IDENT && text == word)
 }
 
+/// A file that defines inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFile {
+    pub path: PathBuf,
+    pub text: String,
+}
+
+/// An entry (`<prefix><name>... = ...;`) that defines an input or a part of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The file it is in, as an index into the files of its [`Sources`].
+    pub file: usize,
+    /// Its bytes in that file.
+    pub range: Range<usize>,
+    /// The bytes of the input's name in its attribute path.
+    pub name_range: Range<usize>,
+    /// What is written before the name: nothing in an `inputs = { }` block,
+    /// `inputs.` in a top-level entry.
+    pub prefix: String,
+}
+
 /// A managed `nixpkgs-patch-*` input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManagedInput {
@@ -66,29 +88,39 @@ pub struct ManagedInput {
     pub pr: Option<u64>,
     /// Its url, if written as a plain string.
     pub url: Option<String>,
-    /// Byte ranges of the entries that define it, in source order.
-    pub entries: Vec<Range<usize>>,
-    /// Byte ranges of its name in each entry's attribute path.
-    pub name_ranges: Vec<Range<usize>>,
-    /// Written as top-level `inputs.<name>...` rather than inside `inputs = { }`.
-    pub flat: bool,
+    /// The entries that define it, in source order. Never empty.
+    pub entries: Vec<Entry>,
 }
 
-/// Where `add` puts a new input when no order is asked for.
+/// A place for a new input in a file, and how to write it there.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum AppendPoint {
-    /// Before the closing brace of the `inputs = { ... }` block at this
-    /// offset, with entries indented by `indent`.
-    Block { close: usize, indent: String },
-    /// After the top-level `inputs.<name>...` entry ending at this offset.
-    Flat { after: usize },
+struct Slot {
+    at: At,
+    prefix: String,
+    indent: String,
 }
 
-/// The flake's managed inputs and where new ones go.
-#[derive(Debug, Clone)]
-pub struct Flake {
-    pub inputs: Vec<ManagedInput>,
-    append: Option<AppendPoint>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    /// Before the line holding this offset.
+    Before(usize),
+    /// After the line holding this offset.
+    After(usize),
+}
+
+/// A replacement of bytes in the file with index `file`.
+#[derive(Debug)]
+struct Edit {
+    file: usize,
+    range: Range<usize>,
+    text: String,
+}
+
+/// The files that define the flake's inputs, and the managed inputs in them.
+#[derive(Debug)]
+pub struct Sources {
+    files: Vec<SourceFile>,
+    inputs: Vec<ManagedInput>,
 }
 
 fn range(node: &impl AstNode) -> Range<usize> {
@@ -140,22 +172,23 @@ fn line_end(src: &str, pos: usize) -> usize {
     src[pos..].find('\n').map_or(src.len(), |i| pos + i)
 }
 
-impl Flake {
-    /// Parses `src`.
-    ///
-    /// # Errors
-    ///
-    /// When `src` is not valid Nix or not an attribute set.
-    pub fn parse(src: &str) -> Result<Self, String> {
-        let root = rnix::Root::parse(src)
+/// Collects the managed inputs of one file.
+struct Scan<'a> {
+    file: usize,
+    src: &'a str,
+    /// The inputs of all files so far: one input can be spread over files.
+    inputs: &'a mut Vec<ManagedInput>,
+    /// Where the file has room for a new input.
+    slot: Option<Slot>,
+}
+
+impl Scan<'_> {
+    fn flake(&mut self) -> Result<(), String> {
+        let root = rnix::Root::parse(self.src)
             .ok()
             .map_err(|e| format!("could not parse: {e}"))?;
         let Some(ast::Expr::AttrSet(top)) = root.expr() else {
             return Err("not an attribute set".into());
-        };
-        let mut flake = Self {
-            inputs: Vec::new(),
-            append: None,
         };
         for entry in top.attrpath_values() {
             let Some(attrpath) = entry.attrpath() else {
@@ -165,45 +198,41 @@ impl Flake {
             if attrs.first().and_then(attr_name).as_deref() != Some("inputs") {
                 continue;
             }
-            match (attrs.len(), entry.value()) {
-                (1, Some(ast::Expr::AttrSet(set))) => {
-                    if let Some(close) = set.r_curly_token() {
-                        let close = usize::from(close.text_range().start());
-                        let indent = set.attrpath_values().next().map_or_else(
-                            || format!("{}  ", line_indent(src, close)),
-                            |first| line_indent(src, range(&first).start).to_owned(),
-                        );
-                        flake.append = Some(AppendPoint::Block { close, indent });
-                    }
+            match (&attrs[1..], entry.value()) {
+                ([], Some(ast::Expr::AttrSet(set))) => {
+                    self.slot = Slot::at_end_of(&set, self.src);
                     for inner in set.attrpath_values() {
                         let Some(path) = inner.attrpath() else {
                             continue;
                         };
-                        let inner_attrs: Vec<_> = path.attrs().collect();
-                        flake.add_entry(&inner, &inner_attrs, false);
+                        self.entry(&inner, &path.attrs().collect::<Vec<_>>());
                     }
                 }
-                (n, _) if n >= 2 => {
-                    flake.append = Some(AppendPoint::Flat {
-                        after: range(&entry).end,
+                (path @ [name, ..], _) => {
+                    let (range, name) = (range(&entry), range(name));
+                    self.slot = Some(Slot {
+                        at: At::After(range.end),
+                        prefix: self.src[range.start..name.start].to_owned(),
+                        indent: line_indent(self.src, range.end).to_owned(),
                     });
-                    flake.add_entry(&entry, &attrs[1..], true);
+                    self.entry(&entry, path);
                 }
                 _ => {}
             }
         }
-        Ok(flake)
+        Ok(())
     }
 
-    /// Records an entry whose attribute path (after `inputs`) is `attrs`.
-    fn add_entry(&mut self, entry: &ast::AttrpathValue, attrs: &[ast::Attr], flat: bool) {
-        let Some(name_attr) = attrs.first() else {
+    /// Records an entry whose attribute path (after `inputs`) is `path`, if it
+    /// is a managed input's.
+    fn entry(&mut self, entry: &ast::AttrpathValue, path: &[ast::Attr]) {
+        let Some((name_attr, rest)) = path.split_first() else {
             return;
         };
         let Some(name) = attr_name(name_attr).filter(|n| n.starts_with(PATCH_PREFIX)) else {
             return;
         };
-        let rest: Vec<_> = attrs[1..].iter().map(attr_name).collect();
+        let rest: Vec<_> = rest.iter().map(attr_name).collect();
         let url = match (rest.as_slice(), entry.value()) {
             ([], Some(ast::Expr::AttrSet(set))) => url_in_set(&set),
             ([Some(u)], Some(ast::Expr::Str(s))) if u == "url" => static_str(&s),
@@ -219,14 +248,17 @@ impl Flake {
                     pr: None,
                     url: None,
                     entries: vec![],
-                    name_ranges: vec![],
-                    flat,
                 });
                 self.inputs.len() - 1
             });
         let input = &mut self.inputs[i];
-        input.entries.push(range(entry));
-        input.name_ranges.push(range(name_attr));
+        let (range, name_range) = (range(entry), range(name_attr));
+        input.entries.push(Entry {
+            file: self.file,
+            prefix: self.src[range.start..name_range.start].to_owned(),
+            range,
+            name_range,
+        });
         if input.url.is_none() {
             input.url = url;
         }
@@ -238,34 +270,49 @@ impl Flake {
             digits.parse().ok()
         });
     }
+}
 
-    /// The url of the managed input whose url is PR `pr`'s patch (or diff).
-    /// Unmanaged inputs with the same url do not count.
-    #[must_use]
-    pub fn pr_patch_url(&self, pr: u64) -> Option<&str> {
-        self.inputs
-            .iter()
-            .filter_map(|i| i.url.as_deref())
-            .find(|u| pr_of_patch_url(u) == Some(pr))
+impl Slot {
+    /// At the end of `set`, in an `inputs = { }` block.
+    fn at_end_of(set: &ast::AttrSet, src: &str) -> Option<Self> {
+        let close = usize::from(set.r_curly_token()?.text_range().start());
+        let indent = set.attrpath_values().next().map_or_else(
+            || format!("{}  ", line_indent(src, close)),
+            |first| line_indent(src, range(&first).start).to_owned(),
+        );
+        Some(Self {
+            at: At::Before(close),
+            prefix: String::new(),
+            indent,
+        })
+    }
+
+    /// Next to `entry`, written in its style.
+    fn beside(entry: &Entry, at: At, src: &str) -> Self {
+        Self {
+            at,
+            prefix: entry.prefix.clone(),
+            indent: line_indent(src, entry.range.start).to_owned(),
+        }
+    }
+
+    /// The offset in `src` and the text that insert the input `name` for PR
+    /// `pr` there.
+    fn insertion(&self, src: &str, name: &str, pr: u64) -> (usize, String) {
+        let block = input_block(name, pr, &self.indent, &self.prefix);
+        match self.at {
+            At::Before(pos) => insert_before(src, pos, &block),
+            At::After(pos) => insert_after(src, pos, &block),
+        }
     }
 }
 
-/// The managed inputs of `src`, in source order.
-///
-/// # Errors
-///
-/// When `src` cannot be parsed.
-pub fn find_managed_inputs(src: &str) -> Result<Vec<ManagedInput>, String> {
-    Flake::parse(src).map(|f| f.inputs)
-}
-
-/// The lines of one patch input named `nixpkgs-patch-<name>` for PR `pr`,
-/// at indentation `indent`, as a top-level `inputs.` entry if `flat`.
+/// The lines of the input `name` for PR `pr` at indentation `indent`, with
+/// `prefix` (e.g. `inputs.`) before its name.
 #[must_use]
-pub fn input_block(name: &str, pr: u64, indent: &str, flat: bool) -> String {
-    let prefix = if flat { "inputs." } else { "" };
+pub fn input_block(name: &str, pr: u64, indent: &str, prefix: &str) -> String {
     format!(
-        "{indent}{prefix}{PATCH_PREFIX}{name} = {{\n\
+        "{indent}{prefix}{name} = {{\n\
          {indent}    url = \"{url}\";\n\
          {indent}    flake = false;\n\
          {indent}}};\n",
@@ -307,26 +354,6 @@ fn splice(src: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     out
 }
 
-/// Removes the given inputs (all their entries) from `src`. Entries on
-/// lines of their own take their whole lines with them.
-#[must_use]
-pub fn remove_inputs(src: &str, remove: &[ManagedInput]) -> String {
-    let edits = remove
-        .iter()
-        .flat_map(|i| &i.entries)
-        .map(|r| {
-            let ls = line_start(src, r.start);
-            let le = line_end(src, r.end);
-            if src[ls..r.start].trim().is_empty() && src[r.end..le].trim().is_empty() {
-                (ls..(le + 1).min(src.len()), String::new())
-            } else {
-                (r.clone(), String::new())
-            }
-        })
-        .collect();
-    splice(src, edits)
-}
-
 /// The inputs in the order nixpkgs-patcher applies them: by name, as Nix
 /// sorts attribute names.
 #[must_use]
@@ -358,206 +385,399 @@ pub fn format_list(inputs: &[ManagedInput]) -> Vec<String> {
         .collect()
 }
 
+/// A `--pre` target that had to be renamed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Rename {
+    pub old: String,
+    pub new: String,
+    /// The files that still use the old name after the rename.
+    pub mentioned_in: Vec<PathBuf>,
+}
+
 /// The result of adding a patch input.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AddResult {
-    /// The PR is already patched by a managed input with this url.
-    Present(String),
-    /// The new flake text; `renamed` is the `--pre` target's `(old, new)`
-    /// name if it had to be renamed.
+    /// The PR is already patched by a managed input with this url, in these
+    /// files.
+    Present { url: String, files: Vec<PathBuf> },
     Added {
-        text: String,
         name: String,
-        renamed: Option<(String, String)>,
+        renamed: Option<Rename>,
+        /// The changed files with their new texts.
+        changed: Vec<SourceFile>,
     },
 }
 
-/// Adds the input `nixpkgs-patch-<name>` for PR `pr` after the existing
-/// inputs, unless the PR's url is already in a managed input.
-///
-/// # Errors
-///
-/// When `src` cannot be parsed or has no inputs to add to, or the name is
-/// taken.
-pub fn apply_patch(name: &str, pr: u64, src: &str) -> Result<AddResult, String> {
-    let flake = Flake::parse(src)?;
-    if let Some(url) = flake.pr_patch_url(pr) {
-        return Ok(AddResult::Present(url.to_owned()));
+impl Sources {
+    /// Reads the files that define the inputs of the flake at `flake_path`.
+    ///
+    /// # Errors
+    ///
+    /// When a file cannot be read or parsed.
+    pub fn load(flake_path: &Path) -> Result<Self, String> {
+        Self::new(vec![SourceFile::read(flake_path)?])
     }
-    let full = format!("{PATCH_PREFIX}{name}");
-    if flake.inputs.iter().any(|i| i.name == full) {
-        return Err(format!("an input named {full} already exists"));
-    }
-    let (at, text) = match flake.append.ok_or("no inputs found")? {
-        AppendPoint::Block { close, indent } => {
-            insert_before(src, close, &input_block(name, pr, &indent, false))
-        }
-        AppendPoint::Flat { after } => {
-            let indent = line_indent(src, after).to_owned();
-            insert_after(src, after, &input_block(name, pr, &indent, true))
-        }
-    };
-    Ok(AddResult::Added {
-        text: splice(src, vec![(at..at, text)]),
-        name: full,
-        renamed: None,
-    })
-}
 
-/// The input `target` refers to: a PR number (matched against the inputs'
-/// PRs, then the name `nixpkgs-patch-<target>`) or an input name, with or
-/// without the `nixpkgs-patch-` prefix.
-///
-/// # Errors
-///
-/// When no managed input matches, or a PR number matches several inputs
-/// and none of them is named after it.
-pub fn resolve_target<'a>(
-    inputs: &'a [ManagedInput],
-    target: &str,
-) -> Result<&'a ManagedInput, String> {
-    let full = format!("{PATCH_PREFIX}{target}");
-    let by_name: Vec<_> = inputs
-        .iter()
-        .filter(|i| i.name == target || i.name == full)
-        .collect();
-    let by_pr: Vec<_> = target.parse::<u64>().map_or_else(
-        |_| vec![],
-        |n| inputs.iter().filter(|i| i.pr == Some(n)).collect(),
-    );
-    match (by_pr.as_slice(), by_name.as_slice()) {
-        ([i], _) | ([] | [_, _, ..], [i]) => Ok(i),
-        ([_, _, ..], _) => Err(format!(
-            "PR {target} is patched by several inputs ({}), name one of them",
-            by_pr
-                .iter()
-                .map(|i| i.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
-        _ => Err(format!(
-            "no nixpkgs-patch input matching `{target}` in flake.nix"
-        )),
-    }
-}
-
-/// Resolves the `--post` and `--pre` targets. With both, the `--post` target
-/// must be applied before the `--pre` one.
-///
-/// # Errors
-///
-/// When a target is unknown or ambiguous, or the `--post` target is not
-/// applied before the `--pre` one.
-pub fn resolve_order<'a>(
-    inputs: &'a [ManagedInput],
-    post: Option<&str>,
-    pre: Option<&str>,
-) -> Result<(Option<&'a ManagedInput>, Option<&'a ManagedInput>), String> {
-    let a = post.map(|t| resolve_target(inputs, t)).transpose()?;
-    let b = pre.map(|t| resolve_target(inputs, t)).transpose()?;
-    if let (Some(a), Some(b)) = (a, b)
-        && a.name >= b.name
-    {
-        return Err(format!(
-            "{} is not applied before {}, so nothing can go after the first and before the second",
-            a.name, b.name
-        ));
-    }
-    Ok((a, b))
-}
-
-/// Adds the input for PR `pr` (named after `name`) so that it is applied
-/// after the input `post` refers to and before the one `pre` refers to.
-///
-/// nixpkgs-patcher applies patches by name, so the name is the first that
-/// sorts right and is free of:
-///
-/// 1. `nixpkgs-patch-<name>`;
-/// 2. `<post>-1-<name>` (sorts right after the `--post` target);
-/// 3. `<pre>-0-<name>`, renaming the `--pre` target to `<pre>-1` (in every
-///    entry that defines it).
-///
-/// The input goes directly above the `--pre` target, or else directly below
-/// the `--post` target, written in the same style (block or `inputs.`).
-///
-/// # Errors
-///
-/// When `src` cannot be parsed, a target is unknown or ambiguous, the
-/// `--post` target is not applied before the `--pre` one, neither is given,
-/// or no name is free.
-pub fn apply_patch_ordered(
-    name: &str,
-    pr: u64,
-    post: Option<&str>,
-    pre: Option<&str>,
-    src: &str,
-) -> Result<AddResult, String> {
-    let flake = Flake::parse(src)?;
-    if let Some(url) = flake.pr_patch_url(pr) {
-        return Ok(AddResult::Present(url.to_owned()));
-    }
-    let inputs = &flake.inputs;
-    let (a, b) = resolve_order(inputs, post, pre)?;
-    if a.is_none() && b.is_none() {
-        return Err("no --pre or --post target".into());
-    }
-    let taken = |n: &str| inputs.iter().any(|i| i.name == n);
-    let fits = |n: &str| {
-        !taken(n) && a.is_none_or(|a| a.name.as_str() < n) && b.is_none_or(|b| n < b.name.as_str())
-    };
-    let plain = format!("{PATCH_PREFIX}{name}");
-    let after_post = a.map(|a| format!("{}-1-{name}", a.name));
-    let (new_name, renamed) = if fits(&plain) {
-        (plain, None)
-    } else if let Some(n) = after_post.filter(|n| fits(n)) {
-        (n, None)
-    } else if let Some(b) = b {
-        let renamed = (b.name.clone(), format!("{}-1", b.name));
-        (format!("{}-0-{name}", b.name), Some(renamed))
-    } else {
-        return Err(format!(
-            "no free name for the new input after {}",
-            a.map_or("?", |a| &a.name)
-        ));
-    };
-    if taken(&new_name) {
-        return Err(format!("an input named {new_name} already exists"));
-    }
-    if let Some((_, n)) = &renamed
-        && taken(n)
-    {
-        return Err(format!("an input named {n} already exists"));
-    }
-    let suffix = &new_name[PATCH_PREFIX.len()..];
-    let mut edits = Vec::new();
-    match (b, a) {
-        (Some(t), _) => {
-            let first = t.entries[0].start;
-            let block = input_block(suffix, pr, line_indent(src, first), t.flat);
-            let (at, text) = insert_before(src, first, &block);
-            edits.push((at..at, text));
-            if let Some((_, new)) = &renamed {
-                edits.extend(t.name_ranges.iter().map(|r| (r.clone(), new.clone())));
+    /// The managed inputs in `files`.
+    ///
+    /// # Errors
+    ///
+    /// When a file cannot be parsed.
+    pub fn new(files: Vec<SourceFile>) -> Result<Self, String> {
+        let mut inputs = Vec::new();
+        for (file, f) in files.iter().enumerate() {
+            Scan {
+                file,
+                src: &f.text,
+                inputs: &mut inputs,
+                slot: None,
             }
+            .flake()
+            .map_err(|e| format!("{}: {e}", f.path.display()))?;
         }
-        (None, Some(t)) => {
-            let last = t.entries[t.entries.len() - 1].end;
-            let block = input_block(suffix, pr, line_indent(src, t.entries[0].start), t.flat);
-            let (at, text) = insert_after(src, last, &block);
-            edits.push((at..at, text));
-        }
-        (None, None) => unreachable!("checked above"),
+        Ok(Self { files, inputs })
     }
-    Ok(AddResult::Added {
-        text: splice(src, edits),
-        name: new_name,
-        renamed,
-    })
+
+    /// The managed inputs in source order.
+    #[must_use]
+    pub fn inputs(&self) -> &[ManagedInput] {
+        &self.inputs
+    }
+
+    /// Where the inputs are, for messages.
+    #[must_use]
+    pub fn location(&self) -> String {
+        self.files[0].path.display().to_string()
+    }
+
+    /// Whether nixpkgs-patcher is referenced anywhere.
+    #[must_use]
+    pub fn has_nixpkgs_patcher(&self) -> bool {
+        self.files.iter().any(|f| has_nixpkgs_patcher(&f.text))
+    }
+
+    /// The input `target` refers to: a PR number (matched against the inputs'
+    /// PRs, then the name `nixpkgs-patch-<target>`) or an input name, with or
+    /// without the `nixpkgs-patch-` prefix.
+    ///
+    /// # Errors
+    ///
+    /// When no managed input matches, or a PR number matches several inputs
+    /// and none of them is named after it.
+    pub fn resolve_target(&self, target: &str) -> Result<&ManagedInput, String> {
+        let full = format!("{PATCH_PREFIX}{target}");
+        let by_name: Vec<_> = self
+            .inputs
+            .iter()
+            .filter(|i| i.name == target || i.name == full)
+            .collect();
+        let by_pr: Vec<_> = target.parse::<u64>().map_or_else(
+            |_| vec![],
+            |n| self.inputs.iter().filter(|i| i.pr == Some(n)).collect(),
+        );
+        match (by_pr.as_slice(), by_name.as_slice()) {
+            ([i], _) | ([] | [_, _, ..], [i]) => Ok(i),
+            ([_, _, ..], _) => Err(format!(
+                "PR {target} is patched by several inputs ({}), name one of them",
+                by_pr
+                    .iter()
+                    .map(|i| i.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            _ => Err(format!(
+                "no nixpkgs-patch input matching `{target}` in {}",
+                self.location()
+            )),
+        }
+    }
+
+    /// Resolves the `--post` and `--pre` targets. With both, the `--post`
+    /// target must be applied before the `--pre` one.
+    ///
+    /// # Errors
+    ///
+    /// When a target is unknown or ambiguous, or the `--post` target is not
+    /// applied before the `--pre` one.
+    pub fn resolve_order(
+        &self,
+        post: Option<&str>,
+        pre: Option<&str>,
+    ) -> Result<(Option<&ManagedInput>, Option<&ManagedInput>), String> {
+        let a = post.map(|t| self.resolve_target(t)).transpose()?;
+        let b = pre.map(|t| self.resolve_target(t)).transpose()?;
+        if let (Some(a), Some(b)) = (a, b)
+            && a.name >= b.name
+        {
+            return Err(format!(
+                "{} is not applied before {}, so nothing can go after the first and before the second",
+                a.name, b.name
+            ));
+        }
+        Ok((a, b))
+    }
+
+    /// Adds an input for PR `pr` (named after `name`) to the file with index
+    /// `file`, unless the PR's url is already in a managed input. It is
+    /// applied after the input `post` refers to and before the one `pre`
+    /// refers to, if given.
+    ///
+    /// nixpkgs-patcher applies patches by name, so the name is the first that
+    /// sorts right and is free of:
+    ///
+    /// 1. `nixpkgs-patch-<name>`;
+    /// 2. `<post>-1-<name>` (sorts right after the `--post` target);
+    /// 3. `<pre>-0-<name>`, renaming the `--pre` target to `<pre>-1` (in every
+    ///    entry that defines it).
+    ///
+    /// The input goes directly above the `--pre` target, or else directly below
+    /// the `--post` target, or else after the other inputs, written in the same
+    /// style (block or `inputs.`).
+    ///
+    /// # Errors
+    ///
+    /// When a target is unknown or ambiguous, the `--post` target is not
+    /// applied before the `--pre` one, no name is free, or the file has no
+    /// inputs to add to.
+    pub fn add(
+        &self,
+        file: usize,
+        name: &str,
+        pr: u64,
+        post: Option<&str>,
+        pre: Option<&str>,
+    ) -> Result<AddResult, String> {
+        let present = self.inputs.iter().find_map(|i| {
+            let url = i.url.as_ref()?;
+            (pr_of_patch_url(url) == Some(pr)).then_some((i, url))
+        });
+        if let Some((input, url)) = present {
+            return Ok(AddResult::Present {
+                url: url.clone(),
+                files: self.files_of(input),
+            });
+        }
+        let (a, b) = self.resolve_order(post, pre)?;
+        let (name, renamed) = self.free_name(name, a, b)?;
+        let src = &self.files[file].text;
+        let here = |e: &&Entry| e.file == file;
+        let above = b
+            .and_then(|b| b.entries.iter().find(here))
+            .map(|e| Slot::beside(e, At::Before(e.range.start), src));
+        let below = a
+            .and_then(|a| a.entries.iter().rfind(here))
+            .map(|e| Slot::beside(e, At::After(e.range.end), src));
+        let slot = above.or(below).map_or_else(|| self.append_slot(file), Ok)?;
+        let (at, text) = slot.insertion(src, &name, pr);
+        let mut edits = vec![Edit {
+            file,
+            range: at..at,
+            text,
+        }];
+        if let (Some(b), Some((_, new))) = (b, &renamed) {
+            edits.extend(b.entries.iter().map(|e| Edit {
+                file: e.file,
+                range: e.name_range.clone(),
+                text: new.clone(),
+            }));
+        }
+        let changed = self.apply(&edits);
+        Ok(AddResult::Added {
+            name,
+            renamed: renamed.map(|(old, new)| Rename {
+                mentioned_in: self.mentions(&old, &changed),
+                old,
+                new,
+            }),
+            changed,
+        })
+    }
+
+    /// The name for a new input between `a` and `b` (see [`Self::add`]), and
+    /// the old and new name of `b` if it has to be renamed.
+    fn free_name(
+        &self,
+        name: &str,
+        a: Option<&ManagedInput>,
+        b: Option<&ManagedInput>,
+    ) -> Result<(String, Option<(String, String)>), String> {
+        let taken = |n: &str| self.inputs.iter().any(|i| i.name == n);
+        let fits = |n: &str| {
+            !taken(n)
+                && a.is_none_or(|a| a.name.as_str() < n)
+                && b.is_none_or(|b| n < b.name.as_str())
+        };
+        let exists = |n: &str| {
+            Err(format!(
+                "an input named {n} already exists in {}",
+                self.location()
+            ))
+        };
+        let plain = format!("{PATCH_PREFIX}{name}");
+        if fits(&plain) {
+            return Ok((plain, None));
+        }
+        let after_post = a.map(|a| format!("{}-1-{name}", a.name));
+        if let Some(n) = after_post.filter(|n| fits(n)) {
+            return Ok((n, None));
+        }
+        match (a, b) {
+            (_, Some(b)) => {
+                let (new, moved) = (format!("{}-0-{name}", b.name), format!("{}-1", b.name));
+                if taken(&new) {
+                    exists(&new)
+                } else if taken(&moved) {
+                    exists(&moved)
+                } else {
+                    Ok((new, Some((b.name.clone(), moved))))
+                }
+            }
+            (Some(a), None) => Err(format!(
+                "no free name for the new input after {} in {}",
+                a.name,
+                self.location()
+            )),
+            (None, None) => exists(&plain),
+        }
+    }
+
+    /// Where the file with index `file` has room for a new input.
+    fn append_slot(&self, file: usize) -> Result<Slot, String> {
+        let f = &self.files[file];
+        let mut scan = Scan {
+            file,
+            src: &f.text,
+            inputs: &mut vec![],
+            slot: None,
+        };
+        scan.flake()?;
+        scan.slot
+            .ok_or_else(|| format!("no inputs found in {}", f.path.display()))
+    }
+
+    /// Removes the given inputs (all their entries): the changed files with
+    /// their new texts. Entries on lines of their own take their whole lines
+    /// with them.
+    #[must_use]
+    pub fn remove(&self, remove: &[&ManagedInput]) -> Vec<SourceFile> {
+        let edits: Vec<_> = remove
+            .iter()
+            .flat_map(|i| &i.entries)
+            .map(|e| {
+                let (src, r) = (&self.files[e.file].text, &e.range);
+                let ls = line_start(src, r.start);
+                let le = line_end(src, r.end);
+                let own_lines =
+                    src[ls..r.start].trim().is_empty() && src[r.end..le].trim().is_empty();
+                Edit {
+                    file: e.file,
+                    range: if own_lines {
+                        ls..(le + 1).min(src.len())
+                    } else {
+                        r.clone()
+                    },
+                    text: String::new(),
+                }
+            })
+            .collect();
+        self.apply(&edits)
+    }
+
+    /// The files `edits` change, with their new texts.
+    fn apply(&self, edits: &[Edit]) -> Vec<SourceFile> {
+        self.files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                let edits: Vec<_> = edits
+                    .iter()
+                    .filter(|e| e.file == i)
+                    .map(|e| (e.range.clone(), e.text.clone()))
+                    .collect();
+                (!edits.is_empty()).then(|| SourceFile {
+                    path: f.path.clone(),
+                    text: splice(&f.text, edits),
+                })
+            })
+            .collect()
+    }
+
+    /// The files that use the identifier `word` once `changed` are written.
+    fn mentions(&self, word: &str, changed: &[SourceFile]) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .map(|f| changed.iter().find(|c| c.path == f.path).unwrap_or(f))
+            .filter(|f| mentions_ident(&f.text, word))
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
+    /// The files that define `input`.
+    #[must_use]
+    pub fn files_of(&self, input: &ManagedInput) -> Vec<PathBuf> {
+        let mut files: Vec<_> = input.entries.iter().map(|e| e.file).collect();
+        files.dedup();
+        files
+            .into_iter()
+            .map(|i| self.files[i].path.clone())
+            .collect()
+    }
+}
+
+impl SourceFile {
+    fn read(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        Ok(Self {
+            path: path.to_owned(),
+            text,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sources(src: &str) -> Result<Sources, String> {
+        Sources::new(vec![SourceFile {
+            path: "flake.nix".into(),
+            text: src.into(),
+        }])
+    }
+
+    fn find_managed_inputs(src: &str) -> Result<Vec<ManagedInput>, String> {
+        sources(src).map(|s| s.inputs)
+    }
+
+    fn apply_patch(name: &str, pr: u64, src: &str) -> Result<AddResult, String> {
+        sources(src)?.add(0, name, pr, None, None)
+    }
+
+    fn apply_patch_ordered(
+        name: &str,
+        pr: u64,
+        post: Option<&str>,
+        pre: Option<&str>,
+        src: &str,
+    ) -> Result<AddResult, String> {
+        sources(src)?.add(0, name, pr, post, pre)
+    }
+
+    fn remove_inputs(src: &str, remove: &[ManagedInput]) -> String {
+        sources(src)
+            .unwrap()
+            .remove(&remove.iter().collect::<Vec<_>>())
+            .pop()
+            .map_or_else(|| src.to_owned(), |f| f.text)
+    }
+
+    fn present(url: &str) -> AddResult {
+        AddResult::Present {
+            url: url.into(),
+            files: vec!["flake.nix".into()],
+        }
+    }
 
     const DUMMY: &str = r#"{
   description = "Test flake";
@@ -615,10 +835,13 @@ mod tests {
     fn added(r: Result<AddResult, String>) -> (String, String, Option<(String, String)>) {
         match r {
             Ok(AddResult::Added {
-                text,
                 name,
                 renamed,
-            }) => (text, name, renamed),
+                mut changed,
+            }) => {
+                let text = changed.pop().unwrap().text;
+                (text, name, renamed.map(|r| (r.old, r.new)))
+            }
             other => panic!("expected an added input, got {other:?}"),
         }
     }
@@ -644,7 +867,7 @@ mod tests {
             "    flake-utils.url = \"github:numtide/flake-utils\";\n    nixpkgs-patch-12345 = {\n        url = \"https://github.com/NixOS/nixpkgs/pull/12345.patch\";\n        flake = false;\n    };\n  };\n"
         ), "{text}");
         assert_eq!(
-            text.replace(&input_block("12345", 12345, "    ", false), ""),
+            text.replace(&input_block("nixpkgs-patch-12345", 12345, "    ", ""), ""),
             DUMMY
         );
     }
@@ -661,16 +884,16 @@ mod tests {
     fn add_present_by_url() {
         assert_eq!(
             apply_patch("12345", 12345, WITH_PATCH),
-            Ok(AddResult::Present(patch_url(12345)))
+            Ok(present(&patch_url(12345))),
         );
         let renamed = WITH_PATCH.replace("nixpkgs-patch-12345 =", "nixpkgs-patch-mine =");
         assert!(matches!(
             apply_patch("12345", 12345, &renamed),
-            Ok(AddResult::Present(_))
+            Ok(AddResult::Present { .. })
         ));
         assert!(matches!(
             apply_patch("12345", 12345, FLAT),
-            Ok(AddResult::Present(_))
+            Ok(AddResult::Present { .. })
         ));
     }
 
@@ -699,11 +922,11 @@ mod tests {
             text,
             format!(
                 "{{\n  inputs = {{\n{}  }};\n}}\n",
-                input_block("1", 1, "    ", false)
+                input_block("nixpkgs-patch-1", 1, "    ", "")
             )
         );
         let (text, _, _) = added(apply_patch("1", 1, "{ inputs = { a.url = \"x\"; }; }"));
-        assert!(Flake::parse(&text).is_ok(), "{text}");
+        assert!(sources(&text).is_ok(), "{text}");
         assert_eq!(names_in_order(&text), ["nixpkgs-patch-1"]);
     }
 
@@ -760,7 +983,7 @@ mod tests {
             ("nixpkgs-patch-20000", Some(20000))
         );
         assert_eq!(flat[0].entries.len(), 2, "url and flake entries");
-        assert!(flat[0].flat);
+        assert_eq!(flat[0].entries[0].prefix, "inputs.");
         assert_eq!(
             (flat[1].name.as_str(), flat[1].pr),
             ("nixpkgs-patch-12345", Some(12345))
@@ -813,8 +1036,8 @@ mod tests {
 
     #[test]
     fn resolves_targets() {
-        let inputs = find_managed_inputs(LIST).unwrap();
-        let name = |t: &str| resolve_target(&inputs, t).ok().map(|i| i.name.clone());
+        let sources = sources(LIST).unwrap();
+        let name = |t: &str| sources.resolve_target(t).ok().map(|i| i.name.clone());
         assert_eq!(name("12345").as_deref(), Some("nixpkgs-patch-12345"));
         assert_eq!(name("fix-foo").as_deref(), Some("nixpkgs-patch-fix-foo"));
         assert_eq!(
@@ -954,11 +1177,14 @@ mod tests {
         assert_eq!(inputs[0].pr, Some(402_466));
         assert_eq!(
             apply_patch("402466", 402_466, &src),
-            Ok(AddResult::Present(diff.into())),
+            Ok(present(diff)),
             "present, reported with the url in the flake"
         );
         assert_eq!(
-            resolve_target(&inputs, "402466").map(|i| i.name.as_str()),
+            sources(&src)
+                .unwrap()
+                .resolve_target("402466")
+                .map(|i| i.name.as_str()),
             Ok("nixpkgs-patch-10-mycelium")
         );
     }
@@ -1062,7 +1288,7 @@ mod tests {
         assert!(apply_patch_ordered("1", 1, Some("20000"), Some("12345"), LIST).is_err());
         assert_eq!(
             apply_patch_ordered("20000", 20000, None, Some("12345"), LIST),
-            Ok(AddResult::Present(patch_url(20000)))
+            Ok(present(&patch_url(20000))),
         );
     }
 

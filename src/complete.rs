@@ -5,7 +5,7 @@
 //! (`nix-pr-patches -- nix-pr-patches <words>...`), so the other flag's
 //! target can be read from there.
 
-use crate::flake::{self, ManagedInput, PATCH_PREFIX};
+use crate::flake::{self, ManagedInput, PATCH_PREFIX, Sources};
 
 /// Which flag's value is being completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,9 +62,10 @@ pub fn flag_value<'a>(words: &'a [String], flag: &str) -> Option<&'a str> {
 /// line: with `--post A`, `--pre` targets must sort after A; with `--pre B`,
 /// `--post` targets must sort before B. An unresolvable other target does
 /// not narrow anything (the command will report it).
-fn allowed_targets(inputs: Vec<ManagedInput>, flag: Flag, words: &[String]) -> Vec<ManagedInput> {
+fn allowed_targets(sources: &Sources, flag: Flag, words: &[String]) -> Vec<ManagedInput> {
+    let inputs = flake::in_application_order(sources.inputs().to_vec());
     let bound = flag_value(words, flag.other())
-        .and_then(|t| flake::resolve_target(&inputs, t).ok())
+        .and_then(|t| sources.resolve_target(t).ok())
         .map(|i| i.name.clone());
     let Some(bound) = bound else {
         return inputs;
@@ -79,7 +80,7 @@ fn allowed_targets(inputs: Vec<ManagedInput>, flag: Flag, words: &[String]) -> V
 }
 
 /// Completions for `flag`'s target while `current` is being typed, from the
-/// flake source `src` and the command line `words`. What is offered depends on
+/// inputs of `sources` and the command line `words`. What is offered depends on
 /// what is typed:
 ///
 /// - digits: PR numbers (only ones patched by a single input, so they
@@ -89,11 +90,15 @@ fn allowed_targets(inputs: Vec<ManagedInput>, flag: Flag, words: &[String]) -> V
 ///
 /// Candidates are in application order.
 #[must_use]
-pub fn target_candidates(src: &str, flag: Flag, current: &str, words: &[String]) -> Vec<Candidate> {
-    let all = flake::in_application_order(flake::find_managed_inputs(src).unwrap_or_default());
+pub fn target_candidates(
+    sources: &Sources,
+    flag: Flag,
+    current: &str,
+    words: &[String],
+) -> Vec<Candidate> {
     let pr_help = |i: &ManagedInput| i.pr.map_or_else(|| "patch".into(), |n| format!("PR #{n}"));
-    let unique_pr = |n: u64| all.iter().filter(|i| i.pr == Some(n)).count() == 1;
-    let inputs = allowed_targets(all.clone(), flag, words);
+    let unique_pr = |n: u64| sources.inputs().iter().filter(|i| i.pr == Some(n)).count() == 1;
+    let inputs = allowed_targets(sources, flag, words);
 
     if !current.is_empty() && current.chars().all(|c| c.is_ascii_digit()) {
         return inputs
@@ -130,6 +135,7 @@ pub fn target_candidates(src: &str, flag: Flag, current: &str, words: &[String])
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flake::SourceFile;
 
     const SRC: &str = r#"{
   inputs = {
@@ -143,12 +149,20 @@ mod tests {
 }
 "#;
 
+    fn sources() -> Sources {
+        Sources::new(vec![SourceFile {
+            path: "flake.nix".into(),
+            text: SRC.into(),
+        }])
+        .unwrap()
+    }
+
     fn words(ws: &[&str]) -> Vec<String> {
         ws.iter().map(|w| (*w).to_owned()).collect()
     }
 
     fn values(flag: Flag, current: &str, ws: &[&str]) -> Vec<String> {
-        target_candidates(SRC, flag, current, &words(ws))
+        target_candidates(&sources(), flag, current, &words(ws))
             .into_iter()
             .map(|c| c.value)
             .collect()
@@ -187,7 +201,7 @@ mod tests {
             values(Flag::Pre, "nixpkgs-patch-d", &[]),
             ["nixpkgs-patch-dup-a", "nixpkgs-patch-dup-b"]
         );
-        let c = &target_candidates(SRC, Flag::Pre, "", &[])[0];
+        let c = &target_candidates(&sources(), Flag::Pre, "", &[])[0];
         assert_eq!(c.help, "PR #12345");
     }
 
@@ -199,7 +213,7 @@ mod tests {
             Vec::<String>::new(),
             "ambiguous PR numbers are left out"
         );
-        let c = &target_candidates(SRC, Flag::Post, "2", &[])[0];
+        let c = &target_candidates(&sources(), Flag::Post, "2", &[])[0];
         assert_eq!(
             (c.value.as_str(), c.help.as_str()),
             ("20000", "nixpkgs-patch-20000")

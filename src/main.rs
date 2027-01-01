@@ -2,7 +2,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
 use nix_pr_patches::commands::{self, AddOptions};
 use nix_pr_patches::complete::{self, Flag};
-use nix_pr_patches::flake;
+use nix_pr_patches::flake::{self, Sources};
 use nix_pr_patches::merged::{Checker, Config};
 use std::ffi::OsStr;
 use std::path::Path;
@@ -65,14 +65,14 @@ fn parse_name(s: &str) -> Result<String, String> {
 
 /// `flag`'s targets from ./flake.nix, given the command line being completed.
 fn complete_targets(flag: Flag, current: &OsStr) -> Vec<CompletionCandidate> {
-    let Ok(contents) = std::fs::read_to_string(FLAKE) else {
+    let Ok(sources) = Sources::load(Path::new(FLAKE)) else {
         return vec![];
     };
     let args: Vec<String> = std::env::args_os()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
     let words = complete::command_line_words(&args);
-    complete::target_candidates(&contents, flag, &current.to_string_lossy(), &words)
+    complete::target_candidates(&sources, flag, &current.to_string_lossy(), &words)
         .into_iter()
         .map(|c| CompletionCandidate::new(c.value).help(Some(c.help.into())))
         .collect()

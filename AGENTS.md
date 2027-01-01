@@ -6,9 +6,10 @@ simd-json for all JSON, the `git` CLI for the merged-check fallback. Built
 with crane (`flake.nix`).
 
 ## Code layout
-- `src/flake.rs`: parsing/editing of flake.nix with rnix (a lossless Nix
-  syntax tree): edits are splices at node ranges, so formatting and
-  comments outside an edit are kept.
+- `src/flake.rs`: `Sources`, the files that define the inputs and the managed
+  inputs in them (one input can have several entries). Files are parsed with
+  rnix (a lossless Nix syntax tree): edits are splices at node ranges, so
+  formatting and comments outside an edit are kept.
 - `src/lock.rs`: the locked nixpkgs from flake.lock.
 - `src/merged.rs`: the merged check (github api, git fallback).
 - `src/commands.rs`: the commands (file IO and output).
