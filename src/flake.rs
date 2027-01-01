@@ -296,9 +296,10 @@ fn insert_after(src: &str, pos: usize, block: &str) -> (usize, String) {
     }
 }
 
-/// Applies non-overlapping replacements to `src`.
+/// Applies non-overlapping replacements to `src`. An insertion at the start
+/// of a replaced range goes before the replacement.
 fn splice(src: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
-    edits.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));
+    edits.sort_by_key(|(r, _)| std::cmp::Reverse((r.start, r.end)));
     let mut out = src.to_owned();
     for (r, text) in edits {
         out.replace_range(r, &text);
@@ -891,6 +892,23 @@ mod tests {
         assert!(
             mentions_ident(&text, "nixpkgs-patch-12345"),
             "outputs still uses it"
+        );
+    }
+
+    #[test]
+    fn pre_renames_target_sharing_its_line() {
+        let src = "{ inputs = { nixpkgs-patch-5.url = \"https://github.com/NixOS/nixpkgs/pull/5.patch\"; }; }";
+        let (text, name, _) = added(apply_patch_ordered("7", 7, None, Some("5"), src));
+        assert_eq!(name, "nixpkgs-patch-5-0-7");
+        let inputs = find_managed_inputs(&text).unwrap();
+        let found: Vec<_> = inputs.iter().map(|i| (i.name.as_str(), i.pr)).collect();
+        assert_eq!(
+            found,
+            [
+                ("nixpkgs-patch-5-0-7", Some(7)),
+                ("nixpkgs-patch-5-1", Some(5))
+            ],
+            "{text}"
         );
     }
 
