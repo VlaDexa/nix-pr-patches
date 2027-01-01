@@ -377,11 +377,16 @@ pub enum AddResult {
 ///
 /// # Errors
 ///
-/// When `src` cannot be parsed or has no inputs to add to.
+/// When `src` cannot be parsed or has no inputs to add to, or the name is
+/// taken.
 pub fn apply_patch(name: &str, pr: u64, src: &str) -> Result<AddResult, String> {
     let flake = Flake::parse(src)?;
     if let Some(url) = flake.pr_patch_url(pr) {
         return Ok(AddResult::Present(url.to_owned()));
+    }
+    let full = format!("{PATCH_PREFIX}{name}");
+    if flake.inputs.iter().any(|i| i.name == full) {
+        return Err(format!("an input named {full} already exists"));
     }
     let (at, text) = match flake.append.ok_or("no inputs found")? {
         AppendPoint::Block { close, indent } => {
@@ -394,7 +399,7 @@ pub fn apply_patch(name: &str, pr: u64, src: &str) -> Result<AddResult, String> 
     };
     Ok(AddResult::Added {
         text: splice(src, vec![(at..at, text)]),
-        name: format!("{PATCH_PREFIX}{name}"),
+        name: full,
         renamed: None,
     })
 }
@@ -713,6 +718,10 @@ mod tests {
             "syntax error"
         );
         assert!(apply_patch("1", 1, "[ ]").is_err(), "not an attribute set");
+        assert!(
+            apply_patch("foo", 2, "{ inputs = { nixpkgs-patch-foo.url = \"x\"; }; }").is_err(),
+            "name taken"
+        );
     }
 
     #[test]

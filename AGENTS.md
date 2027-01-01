@@ -69,6 +69,7 @@ nixpkgs-patch-${PR_NUMBER} = {
     flake = false;
 };
 ```
+   If an input with that name already exists (for another PR), it is an error.
 7. With `--pre TARGET` and/or `--post TARGET` (anywhere in the arguments,
    each at most once) the new patch must be applied before the `--pre`
    target and after the `--post` target. A TARGET is a PR number (matched

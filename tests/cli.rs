@@ -270,6 +270,15 @@ fn add_bad_targets_fail_without_changes() {
 }
 
 #[test]
+fn add_rejects_a_taken_name() {
+    let env = Env::new(FLAKE, None);
+    let o = env.run(&["30000", "12345"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("an input named nixpkgs-patch-12345 already exists in flake.nix"));
+    assert_eq!(env.flake(), FLAKE);
+}
+
+#[test]
 fn add_rejects_bad_arguments() {
     let env = Env::new(FLAKE, None);
     for args in [
