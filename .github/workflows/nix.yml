@@ -18,7 +18,7 @@ jobs:
           - default # nixpkgs locked in flake.lock
           - nixpkgs-unstable
           - nixos-unstable
-          - nixos-26.05 # latest stable release, bump when a new one branches off
+          - nixos-26.11 # latest stable release, bump when a new one branches off
     steps:
       - uses: actions/checkout@v7
 
