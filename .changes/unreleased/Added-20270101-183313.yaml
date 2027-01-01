@@ -1,3 +1,0 @@
-kind: Added
-body: The merged check uses the `github.com` token from the `access-tokens` setting in `nix.conf` when `GITHUB_TOKEN` is not set, for a higher GitHub API rate limit.
-time: 2027-01-01T18:33:13.539067271+01:00
