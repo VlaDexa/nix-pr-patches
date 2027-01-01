@@ -1,11 +1,11 @@
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueHint};
 use clap_complete::engine::{ArgValueCompleter, CompletionCandidate};
 use nix_pr_patches::commands::{self, AddOptions};
 use nix_pr_patches::complete::{self, Flag};
 use nix_pr_patches::flake::{self, Sources};
 use nix_pr_patches::merged::{Checker, Config};
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const FLAKE: &str = "flake.nix";
@@ -18,6 +18,9 @@ const LOCK: &str = "flake.lock";
 /// applies patches in alphabetical order of input name; --pre and --post
 /// choose names (renaming the --pre target if needed) so the new patch is
 /// applied before/after another one.
+///
+/// If flake-file generates flake.nix, the inputs are read from and edited in
+/// its modules instead, and --file names the module to add the patch to.
 #[derive(Debug, Parser)]
 #[command(
     name = "nix-pr-patches",
@@ -44,6 +47,10 @@ struct Cli {
     /// Apply the new patch after TARGET (a PR number or input name)
     #[arg(long, value_name = "TARGET", add = ArgValueCompleter::new(|c: &OsStr| complete_targets(Flag::Post, c)))]
     post: Option<String>,
+
+    /// The module to add the patch to, needed if flake-file generates flake.nix
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+    file: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -63,7 +70,8 @@ fn parse_name(s: &str) -> Result<String, String> {
     }
 }
 
-/// `flag`'s targets from ./flake.nix, given the command line being completed.
+/// `flag`'s targets among the inputs of ./flake.nix (or of the modules it is
+/// generated from), given the command line being completed.
 fn complete_targets(flag: Flag, current: &OsStr) -> Vec<CompletionCandidate> {
     let Ok(sources) = Sources::load(Path::new(FLAKE)) else {
         return vec![];
@@ -97,6 +105,7 @@ async fn main() -> ExitCode {
                 name: cli.name,
                 post: cli.post,
                 pre: cli.pre,
+                file: cli.file,
             };
             commands::add(&checker(), flake, lock, &opts).await
         }

@@ -4,9 +4,9 @@ A CLI that manages `nixpkgs-patch-*` inputs (for
 [nixpkgs-patcher](https://github.com/gepbird/nixpkgs-patcher)) in `flake.nix`.
 
 ```
-nix-pr-patches <PR_NUMBER> [NAME] [--post TARGET] [--pre TARGET]   add a patch input for the PR
-nix-pr-patches list                                                list patch inputs in application order
-nix-pr-patches trim                                                remove patch inputs whose PRs were merged
+nix-pr-patches <PR_NUMBER> [NAME] [--post TARGET] [--pre TARGET] [--file FILE]   add a patch input for the PR
+nix-pr-patches list                                                              list patch inputs in application order
+nix-pr-patches trim                                                              remove patch inputs whose PRs were merged
 ```
 
 nixpkgs-patcher applies patches in alphabetical order of input name. `--pre TARGET`
@@ -21,14 +21,24 @@ See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.
 
 ## flake-file
 
-If [flake-file](https://github.com/denful/flake-file) generates your `flake.nix`,
-`list` and `trim` work on your modules and leave `flake.nix` alone. Run
-`nix run .#write-flake` and then `nix flake lock` afterwards.
+If [flake-file](https://github.com/denful/flake-file) generates your `flake.nix`, the
+patch inputs are in your modules, and `flake.nix` is never edited. Say which module a new
+patch goes to:
+
+```sh
+nix-pr-patches 12345 --file modules/patches.nix
+nix run .#write-flake
+nix flake lock
+```
+
+`list`, `trim`, `--pre` and `--post` look at all `.nix` files of the project that git does
+not ignore. When `--pre` renames a patch, run `nix run --no-write-lock-file .#write-flake`
+instead, as the tool tells you, so that the renamed patch keeps its pin.
 
 ## Shell completions
 
 The Nix package installs bash, zsh and fish completions. They complete commands,
-flags, and the patch inputs of `./flake.nix` as `--pre`/`--post` targets: by full
+flags, and the patch inputs of the flake in `./` as `--pre`/`--post` targets: by full
 name, by name without the `nixpkgs-patch-` prefix, or by PR number (type digits).
 With `--post A` already given, `--pre` only offers targets after A, and vice versa.
 Without Nix, register them yourself:
